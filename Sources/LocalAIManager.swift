@@ -102,6 +102,109 @@ struct OllamaLoaded {
     let expiresAt: Date?
 }
 
+/// What a running request's numbers looked like once it finished, kept on the row afterwards
+/// so prefix-cache reuse (or the lack of it) is visible from one turn to the next.
+struct RequestStats {
+    var promptTokens = 0
+    var cachedTokens = 0
+    var outputTokens = 0
+    var prefillSeconds: Double?      // ≈ TTFT for a local server: the wait before the first token
+    var decodeRate: Double?          // output tokens/s
+    var at = Date()
+}
+
+/// Live activity for one loaded model: an in-flight prefill/decode, or the last request it served.
+struct ModelActivity {
+    enum Phase { case prefill, decode }
+    var phase: Phase = .prefill
+    var fraction: Double?            // 0…1 while prefilling; nil = busy but no usable percentage
+    var processed: Int?              // tokens read (prefill) or generated (decode)
+    var total: Int?                  // prompt tokens
+    var contextTokens: Int?          // the model's context window, for "202K / 262K"
+    var rate: Double?                // tokens/s
+    var elapsed: Double?             // seconds since the request started
+    var cacheReused: Double?         // 0…1 of the prompt matched the prefix cache
+    var truncated = false            // Ollama: the conversation was cut to fit the context
+    var live = true                  // false once the request ended
+    var updated = Date()
+    var last: RequestStats?          // the previous completed request
+
+    /// Seconds left, from the current rate; nil when there is nothing to extrapolate.
+    var eta: Double? {
+        guard live, phase == .prefill, let f = fraction, f > 0.01, f < 0.999,
+              let e = elapsed else { return nil }
+        let left = e * (1 - f) / f
+        return left.isFinite && left > 0 ? left : nil
+    }
+}
+
+/// The extra numbers Splash's `/status` carries that are worth a tooltip line.
+struct SplashMetrics {
+    var prefillRate: Double?         // tokens/s, average over recent prefill work
+    var decodeRate: Double?          // tokens/s, average over recent decode work
+    var ttftP50: Double?             // ms
+    var ttftP95: Double?             // ms
+    var itlP50: Double?              // ms
+    var itlP95: Double?              // ms
+    var draftAcceptance: Double?     // 0…1 speculative-decoding acceptance
+    var cacheHits: Int?
+    var cacheReusedTokens: Int?
+    var cacheColdMisses: Int?
+    var memoryPressure: String?      // normal / warning / critical
+    var thermal: String?             // nominal / fair / serious / critical
+    var queued: Int?
+    var oldestWaitMs: Double?        // a request stuck waiting for memory
+    var uptime: Double?              // seconds since the engine started
+}
+
+/// Incremental reader for a log that is appended to. Keeps a byte offset and the trailing
+/// partial line, and seeds from the last `seedBytes` on first read or after a rotation.
+struct LogTail {
+    var offset: UInt64 = 0
+    var carry = ""
+    var seeded = false
+
+    mutating func newLines(path: String, seedBytes: UInt64 = 262_144) -> [String] {
+        guard let fh = FileHandle(forReadingAtPath: path) else { return [] }
+        defer { try? fh.close() }
+        let size = (try? fh.seekToEnd()) ?? 0
+        if !seeded || size < offset {         // first read, or the file was rotated/truncated
+            offset = size > seedBytes ? size - seedBytes : 0
+            carry = ""
+            seeded = true
+        }
+        guard size > offset else { return [] }
+        try? fh.seek(toOffset: offset)
+        guard let data = try? fh.readToEnd() else { return [] }
+        offset = size
+        let text = carry + (String(data: data, encoding: .utf8) ?? "")
+        var lines = text.components(separatedBy: "\n")
+        carry = lines.popLast() ?? ""          // keep the unfinished tail for the next read
+        return lines
+    }
+}
+
+/// One llama.cpp slot inside Ollama's shared server log. Ollama runs one runner per model, and a
+/// model can have several slots (`OLLAMA_NUM_PARALLEL`), so state is keyed by slot id.
+struct OllamaSlot {
+    var task = -1
+    var contextTokens: Int?
+    var total: Int?
+    var processed: Int?
+    var fraction: Double?
+    var rate: Double?
+    var elapsed: Double?
+    var prefillSeconds: Double?
+    var phase: ModelActivity.Phase = .prefill
+    var generated: Int?
+    var decodeRate: Double?
+    var cacheReused: Double?
+    var truncated = false
+    var live = false
+    var updated = Date.distantPast
+    var last: RequestStats?
+}
+
 struct MlxServerState {
     var name: String
     var port: Int
@@ -113,6 +216,7 @@ struct MlxServerState {
     var weightsGB: Double = 0
     var keepRunning: Bool = false
     var configured: Bool = true
+    var activity: ModelActivity? = nil
     var panel = false                 // the panel's own slot, rewritten when a model is picked
     /// Snapshot path passed to --model (used to tell which cached models are already served).
     var modelPath: String? { args.firstIndex(of: "--model").flatMap { $0 + 1 < args.count ? args[$0 + 1] : nil } }
@@ -141,6 +245,8 @@ struct SplashServerState {
     var contextTokens: Int? = nil
     var lastLog: String? = nil        // latest log line while starting (download/hash progress)
     var engine = "Splash"             // "Splish" for a server run from a Splish checkout
+    var activity: ModelActivity? = nil
+    var metrics: SplashMetrics? = nil
 
     var id: String { label ?? "pid:\(pid ?? 0)" }
     var configured: Bool { label != nil }
@@ -215,6 +321,8 @@ final class PanelModel {
 
     var ollamaUp = false
     var loaded: [OllamaLoaded] = []
+    /// Live per-slot activity read from Ollama's llama.cpp log, keyed by slot id.
+    var ollamaSlots: [Int: ModelActivity] = [:]
     var installed: [String] = []
     var mlxServers: [MlxServerState] = []
     var splashServers: [SplashServerState] = []
@@ -227,7 +335,7 @@ final class PanelModel {
     var engines: [EngineKind: EngineState] = [:]
     var enginesScannedAt: Date?
     var engineChecking = false
-    var engineJob: EngineJob?
+    var engineJobs: [EngineKind: EngineJob] = [:]
 
     var hfResults: [HFRepo] = []
     var hfDetail: HFRepoDetail?
@@ -572,6 +680,12 @@ final class PressureGraphView: NSView {
     private var refreshTimer: Timer?
     private var tickCount = 0
 
+    // Live prefill/decode activity is read from each backend's own log/status.
+    private var ollamaTail = LogTail()
+    private var ollamaSlots: [Int: OllamaSlot] = [:]
+    private var mlxTails: [Int: LogTail] = [:]      // by port
+    private var splashTails: [String: LogTail] = [:] // by server id
+
     let ollamaBase: String = {
         let host = UserDefaults.standard.string(forKey: "ollamaHost")
             ?? ProcessInfo.processInfo.environment["OLLAMA_HOST"] ?? "http://127.0.0.1:11434"
@@ -586,6 +700,8 @@ final class PressureGraphView: NSView {
     var libraryRescanQueued = false
     var lastJobLogged = ""
     var engineScanInFlight = false
+    var engineRescanQueued = false
+    var engineScanCompletions: [() -> Void] = []
     private weak var debugContent: PanelContentView?   // the `--window` panel, updated like the popover
     let mlxConfigPath = "\(AppPaths.stateDir)/mlx_servers.json"
     let launchAgentsDir = AppPaths.expand("~/Library/LaunchAgents")
@@ -664,7 +780,7 @@ final class PressureGraphView: NSView {
         // .transient: dismisses when clicking outside the panel (telemetry
         // style). Esc also closes via the key monitor below.
         popover.behavior = .transient
-        popover.contentSize = NSSize(width: 400, height: content.fittedHeight)
+        popover.contentSize = NSSize(width: PanelContentView.preferredWidth, height: content.fittedHeight)
         let vc = NSViewController()
         vc.view = content
         popover.contentViewController = vc
@@ -831,7 +947,7 @@ final class PressureGraphView: NSView {
         // (accessory-policy windows can be starved of layer contents off-screen).
         NSApp.setActivationPolicy(.regular)
         let win = NSWindow(
-            contentRect: NSRect(x: 200, y: 200, width: 400, height: 600),
+            contentRect: NSRect(x: 200, y: 200, width: PanelContentView.preferredWidth, height: 600),
             styleMask: [.titled, .closable],
             backing: .buffered, defer: false
         )
@@ -916,6 +1032,7 @@ final class PressureGraphView: NSView {
     func refreshOllama() {
         fetchOllamaPs()
         fetchOllamaTags()
+        pollOllamaActivity()
     }
 
     func refreshMlx() {
@@ -925,7 +1042,7 @@ final class PressureGraphView: NSView {
         let pipe = Pipe()
         task.standardOutput = pipe
         task.standardError = FileHandle.nullDevice
-        var seen = Set<Int>()
+        var claimed = Set<Int>()
         if (try? task.run()) != nil {
             let data = pipe.fileHandleForReading.readDataToEndOfFile()
             task.waitUntilExit()
@@ -933,22 +1050,31 @@ final class PressureGraphView: NSView {
             for line in out.split(separator: "\n") {
                 let parts = line.trimmingCharacters(in: .whitespaces).split(separator: " ", maxSplits: 2)
                 guard parts.count >= 2, let pid = Int(parts[0]), let rssKB = Int(parts[1]) else { continue }
-                seen.insert(pid)
                 let cmdline = parts.count > 2 ? String(parts[2]) : ""
-                var matched = false
-                for i in model.mlxServers.indices
-                where cmdline.contains("--port \(model.mlxServers[i].port)") {
+                let port = cmdline.range(of: "--port (\\d+)", options: .regularExpression)
+                    .flatMap { Int(cmdline[$0].dropFirst("--port ".count)) } ?? 0
+                let path = cmdline.range(of: "--model (.+?)(?= --[A-Za-z-]|$)", options: .regularExpression)
+                    .map { String(cmdline[$0].dropFirst("--model ".count)) }
+                // A port can have several saved profiles, but a live PID has only one owner.
+                let existing = model.mlxServers.indices.first {
+                    !claimed.contains($0) && model.mlxServers[$0].pid == pid
+                }
+                let configured = model.mlxServers.indices.first {
+                    let server = model.mlxServers[$0]
+                    return !claimed.contains($0) && server.configured && server.port == port
+                        && server.modelPath == path
+                }
+                if let i = existing ?? configured {
                     model.mlxServers[i].running = true
                     model.mlxServers[i].pid = pid
                     model.mlxServers[i].rssGB = Double(rssKB) / 1_048_576.0
-                    matched = true
-                }
-                if !matched, !model.mlxServers.contains(where: { $0.pid == pid }) {
-                    let port = cmdline.range(of: "--port (\\d+)", options: .regularExpression)
-                        .map { Int(String(cmdline[$0].dropFirst("--port ".count))) } ?? 0
+                    claimed.insert(i)
+                } else {
+                    claimed.insert(model.mlxServers.count)
                     model.mlxServers.append(MlxServerState(
-                        name: cmdline.contains("mlx_vlm") ? "mlx-vlm" : "mlx server",
-                        port: port ?? 0, binary: "", args: [],
+                        name: path.map { libraryKey(.mlx, $0).name }
+                            ?? (cmdline.contains("mlx_vlm") ? "mlx-vlm" : "mlx server"),
+                        port: port, binary: "", args: path.map { ["--model", $0] } ?? [],
                         running: true, pid: pid,
                         rssGB: Double(rssKB) / 1_048_576.0,
                         keepRunning: false, configured: false
@@ -957,12 +1083,13 @@ final class PressureGraphView: NSView {
             }
         }
         for i in model.mlxServers.indices {
-            if model.mlxServers[i].running, !seen.contains(model.mlxServers[i].pid ?? -1) {
+            if model.mlxServers[i].running, !claimed.contains(i) {
                 model.mlxServers[i].running = false
                 model.mlxServers[i].pid = nil
                 model.mlxServers[i].rssGB = 0
             }
         }
+        pollMlxActivity()
         pushUpdate()
     }
 
@@ -1025,7 +1152,7 @@ final class PressureGraphView: NSView {
         let maxH = (NSScreen.main?.visibleFrame.height ?? 900) - 40
         let h = min(max(height, 320), maxH)
         if view === contentView, let popover {
-            popover.contentSize = NSSize(width: 400, height: h)
+            popover.contentSize = NSSize(width: PanelContentView.preferredWidth, height: h)
         } else if let win = view.window {
             win.setContentSize(NSSize(width: win.contentLayoutRect.width, height: h))
         }
@@ -1040,10 +1167,12 @@ final class PressureGraphView: NSView {
 
     // MARK: Ollama actions
 
-    private func postGenerate(model name: String, keepAlive: Any) {
+    private func postGenerate(model name: String, keepAlive: Any, contextTokens: Int? = nil) {
+        var options: [String: Any] = ["num_predict": 1]
+        if let contextTokens { options["num_ctx"] = contextTokens }
         let payload: [String: Any] = [
             "model": name, "prompt": "", "keep_alive": keepAlive,
-            "stream": false, "options": ["num_predict": 1]
+            "stream": false, "options": options
         ]
         guard let url = URL(string: "\(ollamaBase)/api/generate") else { return }
         var req = URLRequest(url: url, timeoutInterval: 180)
@@ -1063,10 +1192,40 @@ final class PressureGraphView: NSView {
     }
     func loadModel(_ name: String) {
         notePanelIntent(.ollama, name)
-        postGenerate(model: name, keepAlive: "30m")
+        postGenerate(model: name, keepAlive: "30m",
+                     contextTokens: contextWindowTokens(for: .ollama, ref: name))
     }
-    func flushAll() {
-        for m in model.loaded { unloadModel(m.name) }
+
+    /// What a Flush would reclaim right now: the loaded Ollama models and the running servers,
+    /// split into those this panel started and those it didn't.
+    func flushPlan() -> FlushPlan {
+        var p = FlushPlan()
+        for m in model.loaded {
+            p.ollamaNames.append(m.name)
+            p.panelGB += m.sizeGB
+        }
+        for s in model.mlxServers where s.running {
+            let gb = s.weightsGB > 0 ? s.weightsGB : s.rssGB
+            let item = FlushItem(label: "\(shortModelName(s.name)) on :\(s.port)") { [weak self] in self?.stopMlx(s) }
+            if s.panel { p.panel.append(item); p.panelGB += gb } else { p.external.append(item); p.externalGB += gb }
+        }
+        for s in model.splashServers where s.running {
+            let item = FlushItem(label: "\(s.shortName) on :\(s.port)") { [weak self] in self?.stopSplash(s) }
+            if s.label == AppDelegate.panelSplashLabel { p.panel.append(item); p.panelGB += s.memGB }
+            else { p.external.append(item); p.externalGB += s.memGB }
+        }
+        return p
+    }
+
+    /// Unload the plan's Ollama models and stop its servers; `includeExternal` also stops the
+    /// servers the panel didn't start.
+    func performFlush(_ plan: FlushPlan, includeExternal: Bool) {
+        for name in plan.ollamaNames { unloadModel(name) }
+        for item in plan.panel { item.stop() }
+        if includeExternal { for item in plan.external { item.stop() } }
+        for delay in [1.5, 4.0] {
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in self?.refreshAll() }
+        }
     }
 
     // MARK: MLX actions
@@ -1101,6 +1260,14 @@ final class PressureGraphView: NSView {
         task.standardOutput = log ?? FileHandle.nullDevice
         task.standardError = log ?? FileHandle.nullDevice
         guard (try? task.run()) != nil else { return nil }
+        if let i = model.mlxServers.firstIndex(where: {
+            $0.name == srv.name && $0.port == srv.port && $0.binary == srv.binary && $0.args == srv.args
+        }) {
+            model.mlxServers[i].running = true
+            model.mlxServers[i].pid = Int(task.processIdentifier)
+            model.mlxServers[i].rssGB = 0
+        }
+        pushUpdate()
         DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { [weak self] in
             self?.refreshMlx()
         }
@@ -1251,6 +1418,7 @@ final class PressureGraphView: NSView {
                     self.fetchSplashStatus(id: srv.id, port: srv.port)
                 }
                 self.readSplashLogs()
+                self.pollSplashLogActivity()
                 self.updateSplashJob()
                 self.pushUpdate()
             }
@@ -1390,6 +1558,52 @@ final class PressureGraphView: NSView {
                 let active = ["queued", "prefilling", "decoding"].reduce(0.0) { $0 + (num("scheduler", $1) ?? 0) }
                 s.busy = active > 0
                 if let m = (obj["instance"] as? [String: Any])?["model"] as? String { s.model = m }
+
+                // Splash's richer counters (server/metrics.py). Rates are given directly when the
+                // engine exposes them, else averaged from the lifetime counters.
+                var metrics = s.metrics ?? SplashMetrics()
+                metrics.prefillRate = num("metrics", "prefill_tokens_per_second")
+                    ?? AppDelegate.rate(num("metrics", "prefill_input_tokens"), num("metrics", "prefill_wall_ms"))
+                metrics.decodeRate = num("metrics", "decode_tokens_per_second")
+                    ?? AppDelegate.rate(num("metrics", "decode_output_tokens"), num("metrics", "decode_wall_ms"))
+                metrics.ttftP50 = num("metrics", "ttft_ms", "p50")
+                metrics.ttftP95 = num("metrics", "ttft_ms", "p95")
+                metrics.itlP50 = num("metrics", "itl_ms", "p50")
+                metrics.itlP95 = num("metrics", "itl_ms", "p95")
+                metrics.draftAcceptance = num("metrics", "draft_acceptance_rate")
+                metrics.cacheHits = num("cache", "hits").map(Int.init)
+                metrics.cacheReusedTokens = num("cache", "reused_tokens").map(Int.init)
+                metrics.cacheColdMisses = num("cache", "cold_misses").map(Int.init)
+                metrics.memoryPressure = obj["memory_pressure"] as? String
+                metrics.thermal = obj["thermal_state"] as? String ?? metrics.thermal
+                metrics.queued = num("scheduler", "queued").map(Int.init)
+                metrics.oldestWaitMs = num("admission", "oldest_wait_ms")
+                if let start = (obj["instance"] as? [String: Any])?["started_at"] {
+                    if let d = start as? Double { metrics.uptime = Date().timeIntervalSince1970 - d }
+                    else if let str = start as? String, let d = ISO8601DateFormatter().date(from: str) {
+                        metrics.uptime = -d.timeIntervalSinceNow
+                    }
+                }
+                s.metrics = metrics
+
+                let prefilling = (num("scheduler", "prefilling") ?? 0) > 0
+                let decoding = (num("scheduler", "decoding") ?? 0) > 0
+                if prefilling || decoding {
+                    var a = s.activity ?? ModelActivity()
+                    a.live = true
+                    a.updated = Date()
+                    a.phase = prefilling ? .prefill : .decode
+                    a.rate = prefilling ? metrics.prefillRate : metrics.decodeRate
+                    a.fraction = nil               // live progress is only streamed to the caller
+                    a.total = num("metrics", "prefill_input_tokens").map(Int.init)
+                    a.contextTokens = s.contextTokens
+                    s.activity = a
+                } else if var a = s.activity, a.live {
+                    a.live = false
+                    a.updated = Date()
+                    s.activity = a
+                }
+
                 if s.ready { s.lastLog = nil }
                 self.model.splashServers[i] = s
                 self.updateSplashJob()
@@ -1421,6 +1635,169 @@ final class PressureGraphView: NSView {
         // drop the "HH:MM:SS " stamp Splash puts on each line
         return line.map { $0.replacingOccurrences(of: "^[0-9]{2}:[0-9]{2}:[0-9]{2} ", with: "",
                                                    options: .regularExpression) }
+    }
+
+    // MARK: live activity (prefill / decode)
+
+    /// Capture groups of the first match; nil when the pattern doesn't match.
+    private func groups(_ pattern: String, _ text: String) -> [String]? {
+        guard let re = try? NSRegularExpression(pattern: pattern),
+              let m = re.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)) else { return nil }
+        return (0..<m.numberOfRanges).map { i in
+            let r = m.range(at: i)
+            guard r.location != NSNotFound, let rr = Range(r, in: text) else { return "" }
+            return String(text[rr])
+        }
+    }
+
+    /// Fold the new tail of Ollama's llama.cpp log into per-slot state. Only a local Ollama
+    /// writes a readable log; a custom `ollamaHost` has nothing we can tail.
+    func pollOllamaActivity() {
+        guard ollamaBase.contains("127.0.0.1") || ollamaBase.contains("localhost") else { return }
+        let path = AppPaths.expand("~/.ollama/logs/server.log")
+        for line in ollamaTail.newLines(path: path) { ingestOllama(line) }
+        model.ollamaSlots = ollamaSlots.mapValues { AppDelegate.activity($0) }
+    }
+
+    /// The activity for a loaded model: its slot's, matched by context window (the log's
+    /// `n_ctx_slot` equals `/api/ps`'s `context_length`), else the only slot when there's one model.
+    static func activity(for m: OllamaLoaded, slots: [Int: ModelActivity]) -> ModelActivity? {
+        let live = slots.values.filter { $0.live }
+        if let ctx = m.contextLength, let hit = live.first(where: { $0.contextTokens == ctx }) { return hit }
+        if live.count == 1, slots.count == 1 { return live.first }
+        let last = slots.values.compactMap { $0.last }.max { $0.at < $1.at }
+        return live.first ?? last.map { var a = ModelActivity(); a.live = false; a.last = $0; return a }
+    }
+
+    static func activity(_ s: OllamaSlot) -> ModelActivity {
+        var a = ModelActivity()
+        a.live = s.live && Date().timeIntervalSince(s.updated) < 60
+        a.phase = s.phase
+        a.fraction = s.fraction
+        a.processed = s.phase == .decode ? s.generated : s.processed
+        a.total = s.total
+        a.contextTokens = s.contextTokens
+        a.rate = s.phase == .decode ? s.decodeRate : s.rate
+        a.elapsed = s.elapsed
+        a.cacheReused = s.cacheReused
+        a.truncated = s.truncated
+        a.last = s.last
+        a.updated = s.updated
+        return a
+    }
+
+    private func ingestOllama(_ line: String) {
+        guard let g = groups("id\\s+(\\d+) \\| task (-?\\d+) \\| (.*)$", line) else { return }
+        let slot = Int(g[1]) ?? 0
+        let task = Int(g[2]) ?? -1
+        let body = g[3]
+        var s = ollamaSlots[slot] ?? OllamaSlot()
+        if task >= 0 { s.task = task }
+        s.updated = Date()
+
+        if body.hasPrefix("new prompt"),
+           let h = groups("n_ctx_slot = (\\d+), n_keep = (\\d+), task\\.n_tokens = (\\d+)", body) {
+            s.contextTokens = Int(h[1]); s.total = Int(h[3])
+            s.processed = 0; s.fraction = 0; s.rate = nil; s.elapsed = nil
+            s.prefillSeconds = nil; s.generated = nil; s.decodeRate = nil
+            s.phase = .prefill; s.live = true; s.truncated = false; s.cacheReused = nil
+        } else if body.hasPrefix("selected slot by LCP similarity"),
+                  let h = groups("f_sim_best = ([\\d.]+)", body) {
+            s.cacheReused = Double(h[1])
+        } else if body.hasPrefix("prompt processing"),
+                  let h = groups("n_tokens =\\s*(\\d+), progress = ([\\d.]+), t =\\s*([\\d.]+) s / ([\\d.]+) tokens per second", body) {
+            s.processed = Int(h[1]); s.fraction = Double(h[2])
+            s.elapsed = Double(h[3]); s.rate = Double(h[4]); s.prefillSeconds = Double(h[3])
+            s.phase = .prefill; s.live = true
+        } else if body.hasPrefix("n_gen"),
+                  let h = groups("n_gen =\\s*(\\d+), tg =\\s*([\\d.]+) t/s, tg_3s =\\s*([\\d.]+) t/s", body) {
+            s.generated = Int(h[1]); s.decodeRate = Double(h[2])
+            s.phase = .decode; s.live = true
+        } else if body.hasPrefix("stop processing"),
+                  let h = groups("n_tokens = (\\d+), truncated = (\\d+)", body) {
+            s.truncated = (Int(h[2]) ?? 0) > 0
+            s.live = false
+            var last = s.last ?? RequestStats()
+            last.promptTokens = s.total ?? 0
+            last.cachedTokens = Int(Double(s.total ?? 0) * (s.cacheReused ?? 0))
+            last.outputTokens = max(0, (Int(h[1]) ?? 0) - (s.total ?? 0))
+            last.prefillSeconds = s.prefillSeconds
+            last.decodeRate = s.decodeRate
+            last.at = Date()
+            s.last = last
+        }
+        ollamaSlots[slot] = s
+    }
+
+    /// MLX servers log prompt-processing progress but no generation rate, so the row shows a
+    /// percentage bar while reading and a plain "Generating" once the prompt is in.
+    func pollMlxActivity() {
+        for i in model.mlxServers.indices where model.mlxServers[i].running {
+            let port = model.mlxServers[i].port
+            var tail = mlxTails[port] ?? LogTail()
+            let lines = tail.newLines(path: AppDelegate.mlxLogPath(port: port), seedBytes: 65_536)
+            mlxTails[port] = tail
+            guard !lines.isEmpty else { continue }
+            var a = model.mlxServers[i].activity
+            for line in lines {
+                guard let h = groups("Prompt processing progress: (\\d+)/(\\d+)", line) else { continue }
+                let done = Int(h[1]) ?? 0, total = Int(h[2]) ?? 0
+                var n = ModelActivity()
+                n.live = true
+                n.processed = done
+                n.total = total
+                n.fraction = total > 0 ? Double(done) / Double(total) : nil
+                n.phase = (total > 0 && done >= total) ? .decode : .prefill
+                n.updated = Date()
+                n.last = a?.last
+                a = n
+            }
+            model.mlxServers[i].activity = a
+        }
+    }
+
+    /// Splash streams live prompt progress only to the client that asked for it, so from the
+    /// outside its log gives the finished-request summary and the thermal transitions.
+    func pollSplashLogActivity() {
+        for i in model.splashServers.indices where model.splashServers[i].running {
+            guard let path = model.splashServers[i].logPath else { continue }
+            let id = model.splashServers[i].id
+            var tail = splashTails[id] ?? LogTail()
+            let lines = tail.newLines(path: path)
+            splashTails[id] = tail
+            guard !lines.isEmpty else { continue }
+            var s = model.splashServers[i]
+            var metrics = s.metrics ?? SplashMetrics()
+            for line in lines {
+                if let h = groups("Done . input ([\\d,]+) . cached ([\\d,]+) . output ([\\d,]+).*?TTFT ([\\d.]+)s . ([\\d.]+) tok/s", line) {
+                    var last = s.activity?.last ?? RequestStats()
+                    last.promptTokens = AppDelegate.number(h[1])
+                    last.cachedTokens = AppDelegate.number(h[2])
+                    last.outputTokens = AppDelegate.number(h[3])
+                    last.prefillSeconds = Double(h[4])
+                    last.decodeRate = Double(h[5])
+                    last.at = Date()
+                    var a = s.activity ?? ModelActivity()
+                    a.live = false
+                    a.last = last
+                    a.updated = Date()
+                    s.activity = a
+                } else if let h = groups("Thermal state: (\\w+) . (\\w+)", line) {
+                    metrics.thermal = h[2]
+                }
+            }
+            s.metrics = metrics
+            model.splashServers[i] = s
+        }
+    }
+
+    /// "69,303" → 69303
+    static func number(_ s: String) -> Int { Int(s.replacingOccurrences(of: ",", with: "")) ?? 0 }
+
+    /// tokens per second from a token count and a duration in milliseconds.
+    static func rate(_ tokens: Double?, _ ms: Double?) -> Double? {
+        guard let t = tokens, let m = ms, t > 0, m > 0 else { return nil }
+        return t * 1000 / m
     }
 
     func stopSplash(_ srv: SplashServerState) {
@@ -1473,11 +1850,15 @@ final class PressureGraphView: NSView {
         let home = AppPaths.home
         let cli = engine == "Splish" ? AppDelegate.splishRoot.map { "\($0)/splish" } ?? AppDelegate.splashCLI
                                      : AppDelegate.splashCLI
+        var args = [cli, "serve", "--model", modelID]
+            + (languageOnly ? ["--language-only"] : [])
+            + ["--host", "127.0.0.1", "--port", "\(AppDelegate.panelSplashPort)"]
+        if let tokens = contextWindowTokens(for: .splash, ref: modelID) {
+            args += ["--max-context", "\(tokens)"]
+        }
         let plist: [String: Any] = [
             "Label": AppDelegate.panelSplashLabel,
-            "ProgramArguments": [cli, "serve", "--model", modelID]
-                + (languageOnly ? ["--language-only"] : [])
-                + ["--host", "127.0.0.1", "--port", "\(AppDelegate.panelSplashPort)"],
+            "ProgramArguments": args,
             "RunAtLoad": false,
             "KeepAlive": false,
             "EnvironmentVariables": ["PATH": "\(home)/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"],
@@ -2763,6 +3144,7 @@ final class LibraryStore {
         var secondsLoaded = 0.0
         var peakGB = 0.0
         var deletedAt: Date?
+        var contextWindowTokens: Int?       // panel-managed loads only; nil = engine default
     }
     private struct File: Codable {
         var version = 1
@@ -2929,6 +3311,19 @@ extension AppDelegate {
         store.isFavorite(libraryKey(backend, ref).key)
     }
 
+    func contextWindowTokens(for backend: Backend, ref: String) -> Int? {
+        guard backend != .mlx else { return nil } // MLX's max-tokens is an output limit, not context.
+        let key = libraryKey(backend, ref).key
+        if let tokens = store.stats(key)?.contextWindowTokens { return tokens }
+        // A GGUF loaded from the HF cache is served by Splash without a Splash install yet.
+        return backend == .splash ? store.stats(libraryKey(.hf, ref).key)?.contextWindowTokens : nil
+    }
+
+    func setContextWindow(_ tokens: Int?, for model: LibraryModel) {
+        store.update(model.key, name: model.name) { $0.contextWindowTokens = tokens }
+        pushUpdate()
+    }
+
     func toggleFavorite(key: String, name: String) {
         store.update(key, name: name) { s in
             s.favorite.toggle()
@@ -3033,7 +3428,19 @@ extension AppDelegate {
 
     // MARK: recent
 
-    func liveKeys() -> Set<String> { Set(sessions.values.map(\.key)) }
+    /// Models already represented by a runtime row, including servers still loading weights.
+    /// Keep the session debounce, but do not wait for Splash's ready status to hide RECENT.
+    func liveKeys() -> Set<String> {
+        var keys = Set(sessions.values.map(\.key))
+        for model in model.loaded { keys.insert(libraryKey(.ollama, model.name).key) }
+        for server in model.mlxServers where server.running {
+            if let path = server.modelPath { keys.insert(libraryKey(.mlx, path).key) }
+        }
+        for server in model.splashServers where server.running {
+            if let ref = server.model ?? server.agentModel { keys.insert(libraryKey(.splash, ref).key) }
+        }
+        return keys
+    }
 
     /// The copy to load by default: the one used last, else Ollama → MLX → Splash → HF cache.
     func preferredInstance(_ m: LibraryModel) -> LibraryInstance? {
@@ -3048,7 +3455,7 @@ extension AppDelegate {
         return nil
     }
 
-    /// Favorites, then the last few models used, that are on disk and not already in memory.
+    /// Favorites, then recent models on disk, excluding running and starting instances.
     func recentItems() -> [RecentItem] {
         guard let snap = model.library else { return [] }
         let live = liveKeys()
@@ -3083,9 +3490,11 @@ extension AppDelegate {
         }
     }
 
-    /// A Splash model already served by one of the user's LaunchAgents starts through that agent.
+    /// Explicit context overrides use the panel slot; saved LaunchAgent arguments stay untouched.
+    /// Without an override, reuse the user's saved launch profile as before.
     func loadSplashModel(_ id: String, languageOnly: Bool? = nil) {
-        if let agent = model.splashServers.first(where: {
+        if contextWindowTokens(for: .splash, ref: id) == nil,
+           let agent = model.splashServers.first(where: {
             $0.label != nil && $0.label != AppDelegate.panelSplashLabel && $0.agentModel?.lowercased() == id.lowercased()
         }) {
             startSplash(agent)
@@ -3291,10 +3700,12 @@ struct EngineState {
     }
 }
 
-/// An install, update or removal in progress (one at a time), shown in the engine's row.
+/// An install, update or removal in progress, shown in that engine's row.
 struct EngineJob {
+    let id = UUID()
     let kind: EngineKind
     let action: String                       // "Updating", "Installing", "Removing"
+    let usesHomebrew: Bool
     var step: String
     var failed = false
     var error: String?
@@ -3655,7 +4066,9 @@ extension LibraryScanner {
 extension AppDelegate {
     // MARK: engines
 
-    static var engineLogPath: String { "\(AppPaths.logPrefix)-engine.log" }
+    static func engineLogPath(_ kind: EngineKind) -> String {
+        "\(AppPaths.logPrefix)-engine-\(kind.rawValue.lowercased()).log"
+    }
     var enginesCheckedAt: Date? { UserDefaults.standard.object(forKey: "enginesCheckedAt") as? Date }
 
     func enginesStale(hours: Double) -> Bool {
@@ -3664,7 +4077,11 @@ extension AppDelegate {
 
     /// Find what's installed (local only: files, git, du), then merge the last known latest versions.
     func rescanEngines(then: (() -> Void)? = nil) {
-        guard !engineScanInFlight else { return }
+        if let then { engineScanCompletions.append(then) }
+        if engineScanInFlight {
+            engineRescanQueued = true
+            return
+        }
         engineScanInFlight = true
         AppDelegate.splishRoot = AppDelegate.findSplishRoot(hint: AppDelegate.splishRoot)
         let root = AppDelegate.splishRoot
@@ -3674,13 +4091,20 @@ extension AppDelegate {
             DispatchQueue.main.async {
                 guard let self else { return }
                 self.engineScanInFlight = false
+                if self.engineRescanQueued {
+                    self.engineRescanQueued = false
+                    self.rescanEngines()
+                    return
+                }
                 let releases = UserDefaults.standard.dictionary(forKey: "engineLatest") as? [String: String] ?? [:]
                 for k in [EngineKind.ollama, .splash] { found[k]?.latest = releases[k.rawValue] }
                 found[.mlx]?.latestPackages = UserDefaults.standard.dictionary(forKey: "engineLatestPackages") as? [String: String] ?? [:]
                 self.model.engines = found
                 self.model.enginesScannedAt = Date()
                 self.pushUpdate()
-                then?()
+                let completions = self.engineScanCompletions
+                self.engineScanCompletions.removeAll()
+                completions.forEach { $0() }
             }
         }
     }
@@ -3725,8 +4149,23 @@ extension AppDelegate {
     }
 
     /// Why an engine can't be installed, updated or removed right now, or nil.
-    func engineBlocker(_ k: EngineKind, removing: Bool) -> String? {
-        if let j = model.engineJob, !j.failed { return "\(j.action) \(j.kind.rawValue) — wait for it to finish" }
+    func engineBlocker(_ k: EngineKind, removing: Bool, ignoring jobID: UUID? = nil) -> String? {
+        if let j = model.engineJobs[k], !j.failed, j.id != jobID {
+            return "\(j.action) \(k.rawValue) — wait for it to finish"
+        }
+        if k == .splash || k == .splish {
+            let other: EngineKind = k == .splash ? .splish : .splash
+            if let j = model.engineJobs[other], !j.failed, removing || j.action == "Removing" {
+                return "\(j.action) \(other.rawValue) — shared models and background servers must finish first"
+            }
+        }
+        if model.engines[k]?.method == .homebrew {
+            for other in EngineKind.allCases where other != k {
+                if let j = model.engineJobs[other], !j.failed, j.usesHomebrew {
+                    return "Homebrew is \(j.action.lowercased()) \(other.rawValue) — wait for its package-manager lock"
+                }
+            }
+        }
         if let job = model.hfJob, !job.done, !job.failed {
             let busy: Bool
             switch job.target {
@@ -3747,14 +4186,37 @@ extension AppDelegate {
         return nil
     }
 
+    private func beginEngineJob(_ k: EngineKind, action: String, step: String) -> EngineJob? {
+        guard engineBlocker(k, removing: action == "Removing") == nil else { return nil }
+        let job = EngineJob(kind: k, action: action, usesHomebrew: model.engines[k]?.method == .homebrew, step: step)
+        model.engineJobs[k] = job
+        pushUpdate()
+        return job
+    }
+
     /// Runs an install or update script; its "==> " lines become the step in the engine's row.
     func runEngineScript(_ k: EngineKind, action: String, script: String, args: [String],
-                         done: ((Bool) -> Void)? = nil) {
-        guard model.engineJob.map({ $0.failed }) ?? true else { return }
-        model.engineJob = EngineJob(kind: k, action: action, step: "Starting…")
-        pushUpdate()
-        FileManager.default.createFile(atPath: AppDelegate.engineLogPath, contents: Data())
-        let log = FileHandle(forWritingAtPath: AppDelegate.engineLogPath)
+                         jobID reservedID: UUID? = nil, done: ((Bool) -> Void)? = nil) {
+        let jobID: UUID
+        if let reservedID {
+            guard let job = model.engineJobs[k], job.id == reservedID, !job.failed else { return }
+            if let blocker = engineBlocker(k, removing: false, ignoring: reservedID) {
+                model.engineJobs[k]?.failed = true
+                model.engineJobs[k]?.error = blocker
+                pushUpdate()
+                done?(false)
+                return
+            }
+            jobID = reservedID
+            model.engineJobs[k]?.step = "Starting…"
+            pushUpdate()
+        } else {
+            guard let job = beginEngineJob(k, action: action, step: "Starting…") else { return }
+            jobID = job.id
+        }
+        let logPath = AppDelegate.engineLogPath(k)
+        FileManager.default.createFile(atPath: logPath, contents: Data())
+        let log = FileHandle(forWritingAtPath: logPath)
         log?.write(Data("\(action) \(k.rawValue) — \(Date())\n".utf8))
         let task = Process()
         task.executableURL = URL(fileURLWithPath: "/bin/sh")
@@ -3767,7 +4229,12 @@ extension AppDelegate {
         let pipe = Pipe()
         task.standardOutput = pipe
         task.standardError = pipe
+        let outputLock = NSLock()
+        var outputClosed = false
         pipe.fileHandleForReading.readabilityHandler = { [weak self] handle in
+            outputLock.lock()
+            defer { outputLock.unlock() }
+            guard !outputClosed else { return }
             let data = handle.availableData
             guard !data.isEmpty else { return }
             log?.write(data)
@@ -3775,60 +4242,77 @@ extension AppDelegate {
                 .last { $0.hasPrefix("==> ") }.map { String($0.dropFirst(4)) }
             guard let step else { return }
             DispatchQueue.main.async {
-                self?.model.engineJob?.step = step
-                self?.pushUpdate()
+                guard let self, self.model.engineJobs[k]?.id == jobID,
+                      self.model.engineJobs[k]?.failed == false else { return }
+                self.model.engineJobs[k]?.step = step
+                self.pushUpdate()
             }
         }
         task.terminationHandler = { [weak self] t in
             pipe.fileHandleForReading.readabilityHandler = nil
+            outputLock.lock()
+            outputClosed = true
             log?.write(pipe.fileHandleForReading.readDataToEndOfFile())
             try? log?.close()
+            outputLock.unlock()
             DispatchQueue.main.async {
-                guard let self else { return }
+                guard let self, self.model.engineJobs[k]?.id == jobID else { return }
                 let ok = t.terminationStatus == 0
                 self.store.log("engine", ["engine": k.rawValue, "action": action, "ok": ok])
-                if ok {
-                    self.model.engineJob = nil
-                } else {
-                    self.model.engineJob?.failed = true
-                    self.model.engineJob?.error = AppDelegate.lastEngineLogLine() ?? "exit status \(t.terminationStatus)"
-                }
+                let failure: String? = ok ? nil : (AppDelegate.lastEngineLogLine(k) ?? "exit status \(t.terminationStatus)")
+                self.model.engineJobs[k]?.step = "Refreshing engine details…"
                 done?(ok)
+                self.pushUpdate()
                 self.refreshAll()
-                self.rescanEngines()
+                self.rescanEngines { [weak self] in
+                    guard let self, self.model.engineJobs[k]?.id == jobID else { return }
+                    if ok {
+                        self.model.engineJobs[k] = nil
+                    } else {
+                        self.model.engineJobs[k]?.failed = true
+                        self.model.engineJobs[k]?.error = failure
+                    }
+                    self.pushUpdate()
+                }
             }
         }
         do { try task.run() } catch {
-            model.engineJob?.failed = true
-            model.engineJob?.error = error.localizedDescription
+            pipe.fileHandleForReading.readabilityHandler = nil
+            outputLock.lock()
+            outputClosed = true
+            try? log?.close()
+            outputLock.unlock()
+            guard model.engineJobs[k]?.id == jobID else { return }
+            model.engineJobs[k]?.failed = true
+            model.engineJobs[k]?.error = error.localizedDescription
             pushUpdate()
+            done?(false)
         }
     }
 
-    static func lastEngineLogLine() -> String? {
-        guard let text = try? String(contentsOfFile: engineLogPath, encoding: .utf8) else { return nil }
+    static func lastEngineLogLine(_ kind: EngineKind) -> String? {
+        guard let text = try? String(contentsOfFile: engineLogPath(kind), encoding: .utf8) else { return nil }
         return text.split(whereSeparator: { $0 == "\n" || $0 == "\r" })
             .map { $0.trimmingCharacters(in: .whitespaces) }
             .last { !$0.isEmpty && !$0.hasPrefix("==> ") }
     }
 
     /// The latest release, from the last check or asked for now.
-    private func withLatest(_ k: EngineKind, action: String, _ go: @escaping (String) -> Void) {
-        if let v = model.engines[k]?.latest { go(v); return }
-        model.engineJob = EngineJob(kind: k, action: action, step: "Looking up the latest release…")
-        pushUpdate()
+    private func withLatest(_ k: EngineKind, action: String, _ go: @escaping (String, UUID) -> Void) {
+        guard let job = beginEngineJob(k, action: action, step: "Looking up the latest release…") else { return }
+        if let v = model.engines[k]?.latest { go(v, job.id); return }
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let v = EngineScanner.latestRelease(k)
             DispatchQueue.main.async {
-                guard let self else { return }
+                guard let self, self.model.engineJobs[k]?.id == job.id,
+                      self.model.engineJobs[k]?.failed == false else { return }
                 guard let v else {
-                    self.model.engineJob = EngineJob(kind: k, action: action, step: "", failed: true,
-                                                     error: "Couldn't reach GitHub for the latest release")
+                    self.model.engineJobs[k]?.failed = true
+                    self.model.engineJobs[k]?.error = "Couldn't reach GitHub for the latest release"
                     self.pushUpdate()
                     return
                 }
-                self.model.engineJob = nil
-                go(v)
+                go(v, job.id)
             }
         }
     }
@@ -3843,8 +4327,9 @@ extension AppDelegate {
                 return
             }
             let dest = st.root ?? EngineScanner.ollamaApps[0]
-            withLatest(k, action: action) { [weak self] v in
-                self?.runEngineScript(k, action: action, script: EngineScripts.ollamaApp, args: [v, dest, EngineScanner.ollamaTeam])
+            withLatest(k, action: action) { [weak self] v, jobID in
+                self?.runEngineScript(k, action: action, script: EngineScripts.ollamaApp,
+                                     args: [v, dest, EngineScanner.ollamaTeam], jobID: jobID)
             }
         case .splash:
             if st.method == .homebrew {
@@ -3852,8 +4337,9 @@ extension AppDelegate {
                 return
             }
             let old = st.method == .release ? st.root : nil
-            withLatest(k, action: action) { [weak self] v in
-                self?.runEngineScript(k, action: action, script: EngineScripts.splashRelease, args: [v, AppDelegate.splashCLI]) { ok in
+            withLatest(k, action: action) { [weak self] v, jobID in
+                self?.runEngineScript(k, action: action, script: EngineScripts.splashRelease,
+                                     args: [v, AppDelegate.splashCLI], jobID: jobID) { ok in
                     // the release it replaced goes to the Trash once the new one answers
                     guard ok, let old, old != "\(AppPaths.home)/splash-\(v)",
                           FileManager.default.fileExists(atPath: "\(old)/release.json") else { return }
@@ -3951,8 +4437,7 @@ extension AppDelegate {
     func removeEngine(_ k: EngineKind, completion: @escaping (String?) -> Void) {
         guard let st = model.engines[k], st.managed else { completion("Not installed by a method the panel knows"); return }
         if let b = engineBlocker(k, removing: true) { completion(b); return }
-        model.engineJob = EngineJob(kind: k, action: "Removing", step: "Removing…")
-        pushUpdate()
+        guard let job = beginEngineJob(k, action: "Removing", step: "Removing…") else { return }
         let agents = engineAgents(k)
         let replacement = replacementCommand(for: k)
         let store = k == .splash ? AppDelegate.splashModelsDir : st.root.map { "\($0)/install/models" }
@@ -3966,7 +4451,14 @@ extension AppDelegate {
                 do { try fm.trashItem(at: URL(fileURLWithPath: path), resultingItemURL: nil) }
                 catch { failure = "Couldn't move \(EngineScanner.tilde(path)) to the Trash: \(error.localizedDescription)" }
             }
-            func step(_ s: String) { DispatchQueue.main.async { self?.model.engineJob?.step = s; self?.pushUpdate() } }
+            func step(_ s: String) {
+                DispatchQueue.main.async {
+                    guard let self, self.model.engineJobs[k]?.id == job.id,
+                          self.model.engineJobs[k]?.failed == false else { return }
+                    self.model.engineJobs[k]?.step = s
+                    self.pushUpdate()
+                }
+            }
 
             if let store {
                 step("Unlinking its models…")
@@ -4026,11 +4518,10 @@ extension AppDelegate {
                 }
             }
             DispatchQueue.main.async {
-                guard let self else { return }
+                guard let self, self.model.engineJobs[k]?.id == job.id else { return }
                 self.store.log("engine", ["engine": k.rawValue, "action": "Removing", "ok": failure == nil,
                                           "error": failure ?? NSNull()])
                 if failure == nil {
-                    self.model.engineJob = nil
                     if k == .splish {
                         AppDelegate.splishRoot = nil
                         UserDefaults.standard.removeObject(forKey: "splishDir")
@@ -4040,15 +4531,23 @@ extension AppDelegate {
                        st.root.map({ AppPaths.expand(bin).hasPrefix($0 + "/") }) == true {
                         UserDefaults.standard.removeObject(forKey: "mlxBinDir")
                     }
-                } else {
-                    self.model.engineJob?.failed = true
-                    self.model.engineJob?.error = failure
                 }
+                self.model.engineJobs[k]?.step = "Refreshing engine details…"
+                self.pushUpdate()
                 self.loadSplashAgents()
                 self.refreshAll()
                 self.rescanLibrary()
-                self.rescanEngines()
-                completion(failure)
+                self.rescanEngines { [weak self] in
+                    guard let self, self.model.engineJobs[k]?.id == job.id else { return }
+                    if let failure {
+                        self.model.engineJobs[k]?.failed = true
+                        self.model.engineJobs[k]?.error = failure
+                    } else {
+                        self.model.engineJobs[k] = nil
+                    }
+                    self.pushUpdate()
+                    completion(failure)
+                }
             }
         }
     }
@@ -4155,11 +4654,125 @@ private func rowButton(_ title: String, width: CGFloat = 58) -> ClosureButton {
 /// Pressure text stays readable in light mode: the hue lives on the symbol and fill only.
 private func chipFill(_ color: NSColor) -> CGColor { color.withAlphaComponent(0.20).cgColor }
 
+// MARK: activity captions
+
+/// "97K" / "1.2M"
+private func tok(_ n: Int) -> String { AppDelegate.formatCount(n) }
+private func pct(_ x: Double) -> String { "\(Int((x * 100).rounded()))%" }
+
+private func etaText(_ seconds: Double) -> String {
+    let s = max(0, Int(seconds.rounded()))
+    if s < 90 { return "~\(s) s left" }
+    if s < 3600 { return "~\(Int((Double(s) / 60).rounded())) min left" }
+    return "~\(s / 3600)h \((s % 3600) / 60)m left"
+}
+
+private func durText(_ seconds: Double) -> String {
+    let s = max(0, Int(seconds.rounded()))
+    if s < 60 { return "\(s)s" }
+    if s < 3600 { return String(format: "%dm%02ds", s / 60, s % 60) }
+    return "\(s / 3600)h\((s % 3600) / 60)m"
+}
+
+/// Still describes an in-flight request (a stalled or finished one stops being fresh).
+private func freshActivity(_ a: ModelActivity) -> Bool { Date().timeIntervalSince(a.updated) < 45 }
+
+/// Ollama drives the exact figures (the log gives precise progress); else the last request's
+/// cache-reuse ratio, so a turn that re-read the whole prompt is obvious.
+private func ollamaRowActivity(_ a: ModelActivity?) -> RowActivity? {
+    guard let a else { return nil }
+    if a.live, freshActivity(a) {
+        if a.phase == .prefill {
+            var p = ["Reading prompt"]
+            if let f = a.fraction { p.append(pct(f)) }
+            if let x = a.processed, let t = a.total { p.append("\(tok(x))/\(tok(t))") }
+            if let r = a.rate { p.append(String(format: "%.0f t/s", r)) }
+            if let e = a.eta { p.append(etaText(e)) }
+            return RowActivity(text: p.joined(separator: " · "), fraction: a.fraction, tint: .systemBlue)
+        }
+        var p = ["Generating"]
+        if let r = a.rate { p.append(String(format: "%.0f t/s", r)) }
+        if let g = a.processed { p.append("\(tok(g)) tok") }
+        return RowActivity(text: p.joined(separator: " · "), fraction: nil, tint: .systemTeal, pulsing: true)
+    }
+    return lastRequestActivity(a.last, label: "Last")
+}
+
+/// MLX logs prompt progress but no generation rate.
+private func mlxRowActivity(_ a: ModelActivity?) -> RowActivity? {
+    guard let a, freshActivity(a) else { return nil }
+    if a.phase == .prefill {
+        var p = ["Reading prompt"]
+        if let f = a.fraction { p.append(pct(f)) }
+        if let x = a.processed, let t = a.total { p.append("\(tok(x))/\(tok(t))") }
+        return RowActivity(text: p.joined(separator: " · "), fraction: a.fraction, tint: .systemBlue)
+    }
+    return RowActivity(text: "Generating", fraction: nil, tint: .systemTeal, pulsing: true)
+}
+
+/// Splash exposes rates and activity, but its live prompt percentage only reaches the caller that
+/// asked for it, so an in-flight request shows a pulsing meter and average rates.
+private func splashRowActivity(_ s: SplashServerState) -> RowActivity? {
+    if let a = s.activity, a.live, freshActivity(a) {
+        var p = [a.phase == .prefill ? "Reading prompt" : "Generating"]
+        if let r = a.phase == .prefill ? s.metrics?.prefillRate : s.metrics?.decodeRate {
+            p.append(String(format: "%.0f t/s", r))
+        }
+        if let t = a.total, t > 0 { p.append("\(tok(t)) in") }
+        if let q = s.metrics?.queued, q > 0 { p.append("\(q) queued") }
+        return RowActivity(text: p.joined(separator: " · "), fraction: nil,
+                           tint: a.phase == .prefill ? .systemBlue : .systemTeal, pulsing: true)
+    }
+    return lastRequestActivity(s.activity?.last, label: "Last")
+}
+
+private func lastRequestActivity(_ last: RequestStats?, label: String) -> RowActivity? {
+    guard let l = last else { return nil }
+    let cached = l.promptTokens > 0 ? Double(l.cachedTokens) / Double(l.promptTokens) : 0
+    var p = [label]
+    if l.promptTokens > 0 { p.append("\(tok(l.promptTokens)) in") }
+    p.append("\(pct(cached)) cached")
+    if let t = l.prefillSeconds { p.append(l.promptTokens > 0 ? "prefill \(durText(t))" : "TTFT \(durText(t))") }
+    if let r = l.decodeRate { p.append(String(format: "%.0f t/s", r)) }
+    return RowActivity(text: p.joined(separator: " · "), fraction: cached, tint: .systemGreen)
+}
+
 private struct RowAction {
     let title: String
     var enabled = true
     let tooltip: String
     let run: () -> Void
+}
+
+/// A compact progress line under a model row: a phase-tinted meter plus one monospaced caption.
+private struct RowActivity {
+    var text: String
+    var fraction: Double?             // nil = no usable percentage
+    var tint: NSColor
+    var pulsing = false               // live but indeterminate: gently animate the meter
+}
+
+/// One server a Flush would stop.
+struct FlushItem {
+    let label: String                 // "Qwen3.8-27B on :8000"
+    let stop: () -> Void
+}
+
+/// What a Flush would reclaim: `panel` is what this panel started, `external` is anything else
+/// (a hand-run `splash serve`, a LaunchAgent, another MLX server) — confirmed separately.
+struct FlushPlan {
+    var ollamaNames: [String] = []
+    var panel: [FlushItem] = []
+    var external: [FlushItem] = []
+    var panelGB = 0.0
+    var externalGB = 0.0
+    var isEmpty: Bool { ollamaNames.isEmpty && panel.isEmpty && external.isEmpty }
+    var summary: String {
+        var parts: [String] = []
+        if !ollamaNames.isEmpty { parts.append("unload \(ollamaNames.count) Ollama model\(ollamaNames.count == 1 ? "" : "s")") }
+        if !panel.isEmpty { parts.append("stop \(panel.count) panel server\(panel.count == 1 ? "" : "s")") }
+        return parts.isEmpty ? "stop the panel's servers" : parts.joined(separator: " and ")
+    }
 }
 
 private struct ModelRow {
@@ -4173,12 +4786,21 @@ private struct ModelRow {
     var action: RowAction? = nil
     var info: String? = nil           // hover text: full ids, pid, context, …
     var dimName = false
+    var activity: RowActivity? = nil  // live prefill/decode meter, or the last request's summary
+}
+
+private struct LoadChoice {
+    let id: String
+    let title: String
+    let tooltip: String
+    var favorite = false
+    let run: () -> Void
 }
 
 private struct RowSpec {
     enum Kind {
         case model(ModelRow)
-        case load(names: [String], tooltip: String, star: (String) -> Bool, pick: (String) -> Void)
+        case load(models: [LoadChoice], servers: [LoadChoice], tooltip: String)
     }
     let key: String
     let kind: Kind
@@ -4188,9 +4810,20 @@ private struct RowSpec {
     var sig: String {
         switch kind {
         case let .model(r):
-            return "\(key)|\(r.pulse ? 1 : 0)|\(r.action?.title ?? "-")|\(r.action?.enabled == true ? 1 : 0)"
-        case .load:
-            return key
+            // Presence and kind of the activity line are structural (they change the row height);
+            // the meter's value and caption are not, so they update in place.
+            let act = r.activity.map { $0.fraction == nil ? "ind" : "det" } ?? "-"
+            return "\(key)|\(r.name)|\(r.port ?? 0)|\(r.pulse ? 1 : 0)|\(r.action?.title ?? "-")|\(r.action?.enabled == true ? 1 : 0)|\(act)"
+        case let .load(models, servers, tooltip):
+            var signature = "\(key)|\(tooltip)"
+            for choice in models {
+                signature += "|\(choice.id)|\(choice.title)|\(choice.tooltip)|\(choice.favorite)"
+            }
+            signature += "|saved"
+            for choice in servers {
+                signature += "|\(choice.id)|\(choice.title)|\(choice.tooltip)"
+            }
+            return signature
         }
     }
 }
@@ -4199,6 +4832,21 @@ private struct RowSpec {
 /// Rounded 34pt row surface with the shared hover highlight.
 private class HoverRowView: NSView {
     private var hoverArea: NSTrackingArea?
+    private var heightConstraint: NSLayoutConstraint!
+    // Long names slide on hover so the whole name is readable without leaving the row.
+    private var nameClip: NSView?
+    private var nameLabel: NSTextField?
+    private var nameOffset: NSLayoutConstraint?
+    private var nameRevealed = false
+
+    private final class NameClipView: NSView {
+        weak var row: HoverRowView?
+
+        override func layout() {
+            super.layout()
+            row?.updateClipMask()
+        }
+    }
 
     init(height: CGFloat = 34) {
         super.init(frame: NSRect(x: 0, y: 0, width: 10, height: height))
@@ -4206,10 +4854,88 @@ private class HoverRowView: NSView {
         layer?.cornerRadius = 10
         layer?.backgroundColor = NSColor.textColor.withAlphaComponent(0.03).cgColor
         translatesAutoresizingMaskIntoConstraints = false
-        heightAnchor.constraint(equalToConstant: height).isActive = true
+        heightConstraint = heightAnchor.constraint(equalToConstant: height)
+        heightConstraint.isActive = true
+    }
+
+    /// Rows grow to fit an activity line; structural changes rebuild via `RowSpec.sig`.
+    func setRowHeight(_ h: CGFloat) {
+        guard abs(heightConstraint.constant - h) > 0.5 else { return }
+        heightConstraint.constant = h
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+    /// Slide a name that is wider than its clip so it can be read in full, then slide back.
+    private func slideName(reveal: Bool) {
+        guard !reduceMotion, let clip = nameClip, let label = nameLabel, let off = nameOffset else { return }
+        let overflow = label.intrinsicContentSize.width - clip.bounds.width
+        guard reveal, overflow > 4 else {
+            guard off.constant != 0 else { return }
+            nameRevealed = false
+            updateClipMask()
+            NSAnimationContext.runAnimationGroup { $0.duration = 0.22; off.animator().constant = 0 }
+            return
+        }
+        nameRevealed = true
+        updateClipMask()
+        NSAnimationContext.runAnimationGroup { ctx in
+            ctx.duration = min(2.5, max(0.6, Double(overflow) / 55))
+            ctx.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+            off.animator().constant = -overflow
+        }
+    }
+
+    /// Fade whichever edge is currently cut off, so a clipped name reads as "there is more".
+    private func updateClipMask() {
+        guard let clip = nameClip, let layer = clip.layer, let label = nameLabel else { return }
+        let w = clip.bounds.width
+        let overflow = label.intrinsicContentSize.width - w
+        guard overflow > 4, w > 0 else { layer.mask = nil; return }
+        let g: CAGradientLayer
+        if let m = layer.mask as? CAGradientLayer { g = m } else {
+            let m = CAGradientLayer()
+            m.startPoint = CGPoint(x: 0, y: 0.5)
+            m.endPoint = CGPoint(x: 1, y: 0.5)
+            layer.mask = m
+            g = m
+        }
+        g.frame = clip.bounds
+        let f = min(0.3, 18 / max(w, 1))
+        if nameRevealed {                      // slid: the left edge is cut off
+            g.locations = [0, NSNumber(value: f), 1]
+            g.colors = [NSColor.clear.cgColor, NSColor.black.cgColor, NSColor.black.cgColor]
+        } else {                               // at rest: the right edge is cut off
+            g.locations = [0, NSNumber(value: 1 - f), 1]
+            g.colors = [NSColor.black.cgColor, NSColor.black.cgColor, NSColor.clear.cgColor]
+        }
+    }
+
+    /// Keep the full attributed name inside a flexible clip; neighboring controls stay fixed.
+    func makeNameClip(_ label: NSTextField) -> NSView {
+        label.lineBreakMode = .byClipping
+        label.maximumNumberOfLines = 1
+        label.translatesAutoresizingMaskIntoConstraints = false
+        label.setContentCompressionResistancePriority(.required, for: .horizontal)
+        let clip = NameClipView()
+        clip.row = self
+        clip.wantsLayer = true
+        clip.layer?.masksToBounds = true
+        clip.translatesAutoresizingMaskIntoConstraints = false
+        clip.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        clip.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        clip.toolTip = label.toolTip
+        clip.addSubview(label)
+        let offset = label.leadingAnchor.constraint(equalTo: clip.leadingAnchor)
+        NSLayoutConstraint.activate([
+            offset,
+            label.centerYAnchor.constraint(equalTo: clip.centerYAnchor),
+            clip.heightAnchor.constraint(equalToConstant: 18),
+        ])
+        nameClip = clip
+        nameLabel = label
+        nameOffset = offset
+        return clip
+    }
 
     // MARK: hover
 
@@ -4223,8 +4949,14 @@ private class HoverRowView: NSView {
         hoverArea = area
     }
 
-    override func mouseEntered(with event: NSEvent) { applyHover(true) }
-    override func mouseExited(with event: NSEvent) { applyHover(false) }
+    override func mouseEntered(with event: NSEvent) {
+        applyHover(true)
+        slideName(reveal: true)
+    }
+    override func mouseExited(with event: NSEvent) {
+        applyHover(false)
+        slideName(reveal: false)
+    }
 
     private func applyHover(_ on: Bool) {
         guard let layer else { return }
@@ -4244,25 +4976,88 @@ private final class MenuAction: NSObject {
     init(_ run: @escaping () -> Void) { self.run = run }
 }
 
+/// A slim rounded meter: a fraction of the track while prefilling, or a gentle pulse when busy
+/// without a usable percentage.
+private final class ActivityBarView: NSView {
+    private let track = CALayer()
+    private let fill = CALayer()
+    var fraction: Double? { didSet { restyle(animated: true) } }
+    var pulsing = false { didSet { restyle(animated: false) } }
+
+    init(tint: NSColor) {
+        super.init(frame: NSRect(x: 0, y: 0, width: 96, height: 5))
+        wantsLayer = true
+        translatesAutoresizingMaskIntoConstraints = false
+        track.backgroundColor = NSColor.textColor.withAlphaComponent(0.12).cgColor
+        fill.backgroundColor = tint.cgColor
+        layer?.addSublayer(track)
+        layer?.addSublayer(fill)
+        heightAnchor.constraint(equalToConstant: 4).isActive = true
+    }
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    func setTint(_ c: NSColor) { fill.backgroundColor = c.cgColor }
+
+    override func layout() {
+        super.layout()
+        CATransaction.begin(); CATransaction.setDisableActions(true)
+        track.frame = bounds
+        track.cornerRadius = bounds.height / 2
+        fill.cornerRadius = bounds.height / 2
+        CATransaction.commit()
+        restyle(animated: false)
+    }
+
+    private func restyle(animated: Bool) {
+        guard bounds.width > 0 else { return }
+        CATransaction.begin()
+        CATransaction.setAnimationDuration(animated && !reduceMotion ? 0.4 : 0)
+        if let f = fraction {
+            let w = max(bounds.height, CGFloat(max(0, min(1, f))) * bounds.width)
+            fill.frame = CGRect(x: 0, y: 0, width: w, height: bounds.height)
+            fill.removeAnimation(forKey: "pulse")
+            fill.opacity = 1
+        } else {
+            fill.frame = bounds
+            if pulsing, !reduceMotion {
+                pulse(fill, to: 0.35, period: 1.4)
+            } else {
+                fill.removeAnimation(forKey: "pulse")
+                fill.opacity = 0.4
+            }
+        }
+        CATransaction.commit()
+    }
+}
+
 private final class ModelRowView: HoverRowView {
     private let detailLabel: NSTextField
+    private var activityLabel: NSTextField?
+    private var activityBar: ActivityBarView?
 
     init(_ r: ModelRow) {
         detailLabel = NSTextField(labelWithString: ModelRowView.detailText(r))
-        super.init()
+        super.init(height: r.activity == nil ? 34 : 54)
+
+        let col = NSStackView()
+        col.orientation = .vertical
+        col.alignment = .leading
+        col.spacing = 0
+        col.edgeInsets = NSEdgeInsets(top: 4, left: 10, bottom: r.activity == nil ? 4 : 6, right: 10)
+        col.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(col)
+        NSLayoutConstraint.activate([
+            col.topAnchor.constraint(equalTo: topAnchor),
+            col.centerYAnchor.constraint(equalTo: centerYAnchor),
+            col.leadingAnchor.constraint(equalTo: leadingAnchor),
+            col.trailingAnchor.constraint(equalTo: trailingAnchor),
+        ])
 
         let row = hstack()
         row.alignment = .centerY
         row.spacing = 8
-        row.edgeInsets = NSEdgeInsets(top: 4, left: 10, bottom: 4, right: 10)
         row.translatesAutoresizingMaskIntoConstraints = false
-        addSubview(row)
-        NSLayoutConstraint.activate([
-            row.topAnchor.constraint(equalTo: topAnchor),
-            row.bottomAnchor.constraint(equalTo: bottomAnchor),
-            row.leadingAnchor.constraint(equalTo: leadingAnchor),
-            row.trailingAnchor.constraint(equalTo: trailingAnchor),
-        ])
+        col.addArrangedSubview(row)
 
         let dot = NSView()
         dot.wantsLayer = true
@@ -4286,19 +5081,18 @@ private final class ModelRowView: HoverRowView {
             pulse(dotLayer, to: 0.4, period: 1.6)
         }
 
+        // The name sits at its full width inside a clipping view, so a long name is revealed by
+        // sliding it on hover (see `slideName`) instead of being truncated to "supergem…Q4_K_M".
         let middle = NSMutableParagraphStyle()
-        middle.lineBreakMode = .byTruncatingMiddle
+        middle.lineBreakMode = .byClipping
         let name = NSAttributedString(string: r.name, attributes: [
             .font: uiFont(13), .paragraphStyle: middle,
             .foregroundColor: r.dimName ? NSColor.secondaryLabelColor : NSColor.labelColor,
         ])
         let nameLabel = NSTextField(labelWithAttributedString: name)
-        nameLabel.lineBreakMode = .byTruncatingMiddle
-        nameLabel.maximumNumberOfLines = 1
-        nameLabel.cell?.truncatesLastVisibleLine = true
         nameLabel.toolTip = r.info ?? r.name
+        let nameClip = makeNameClip(nameLabel)
         toolTip = r.info
-        nameLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
         detailLabel.font = monoFont(10.5)
         detailLabel.textColor = .secondaryLabelColor
@@ -4309,14 +5103,14 @@ private final class ModelRowView: HoverRowView {
         detailLabel.setContentCompressionResistancePriority(.defaultHigh, for: .horizontal)
 
         row.addView(dot, in: .leading)
-        row.addView(nameLabel, in: .leading)
+        row.addView(nameClip, in: .leading)
         if let port = r.port {
-            // own label so middle-truncating a long name never eats the port
+            // own label so a long name never eats the port
             let portLabel = uiLabel(":\(port)", 11, .regular, .secondaryLabelColor, mono: true)
             portLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
             portLabel.setContentHuggingPriority(.required, for: .horizontal)
             row.addView(portLabel, in: .leading)
-            row.setCustomSpacing(4, after: nameLabel)
+            row.setCustomSpacing(4, after: nameClip)
         }
         row.addView(detailLabel, in: .trailing)
 
@@ -4327,6 +5121,31 @@ private final class ModelRowView: HoverRowView {
             btn.onAction = a.run
             row.addView(btn, in: .trailing)
         }
+
+        if let a = r.activity {
+            let actStack = NSStackView()
+            actStack.orientation = .vertical
+            actStack.alignment = .leading
+            actStack.spacing = 3
+            actStack.translatesAutoresizingMaskIntoConstraints = false
+            let label = uiLabel(a.text, 10, .regular, .secondaryLabelColor, mono: true)
+            label.alignment = .left
+            label.lineBreakMode = .byTruncatingTail
+            label.maximumNumberOfLines = 1
+            label.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+            let bar = ActivityBarView(tint: a.tint)
+            bar.fraction = a.fraction
+            bar.pulsing = a.pulsing
+            actStack.addArrangedSubview(label)
+            actStack.addArrangedSubview(bar)
+            label.widthAnchor.constraint(equalTo: actStack.widthAnchor).isActive = true
+            bar.widthAnchor.constraint(equalTo: actStack.widthAnchor).isActive = true
+            col.addArrangedSubview(actStack)
+            actStack.widthAnchor.constraint(equalTo: col.widthAnchor, constant: -20).isActive = true
+            col.setCustomSpacing(3, after: row)
+            activityLabel = label
+            activityBar = bar
+        }
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
@@ -4335,14 +5154,26 @@ private final class ModelRowView: HoverRowView {
         [r.size, r.detail].filter { !$0.isEmpty }.joined(separator: " · ")
     }
 
+
     func update(_ r: ModelRow) {
         detailLabel.stringValue = ModelRowView.detailText(r)
         toolTip = r.info
+        if let a = r.activity {
+            activityLabel?.stringValue = a.text
+            activityBar?.setTint(a.tint)
+            activityBar?.pulsing = a.pulsing
+            activityBar?.fraction = a.fraction
+            setRowHeight(54)
+        } else {
+            setRowHeight(34)
+        }
     }
 
 }
 
 final class PanelContentView: NSView, NSSearchFieldDelegate, NSMenuDelegate {
+    /// Popover width. Wide enough that most model names fit without scrolling.
+    static let preferredWidth: CGFloat = 460
     private let model: PanelModel
     private weak var appDelegate: AppDelegate?
 
@@ -4356,7 +5187,11 @@ final class PanelContentView: NSView, NSSearchFieldDelegate, NSMenuDelegate {
     private var swapChip: NSStackView!
     private var swapChipLabel: NSTextField!
     private var ollamaMetaLabel: NSTextField!
-    private var ejectAllButton: ClosureButton!
+    private var flushButton: ClosureButton!
+    private var flushSection: NSStackView!
+    private var flushRows: NSStackView!
+    private var flushConfirming = false
+    private var flushSig = ""
     private var mlxMetaLabel: NSTextField!
     private var splashMetaLabel: NSTextField!
     private var ollamaRows: NSStackView!
@@ -4440,6 +5275,7 @@ final class PanelContentView: NSView, NSSearchFieldDelegate, NSMenuDelegate {
 
     // Engines tab
     private struct PendingEngineRemoval {
+        let id = UUID()
         let kind: EngineKind
         var plan: EngineRemovalPlan?
         var busy = false
@@ -4456,7 +5292,7 @@ final class PanelContentView: NSView, NSSearchFieldDelegate, NSMenuDelegate {
     init(model: PanelModel, appDelegate: AppDelegate) {
         self.model = model
         self.appDelegate = appDelegate
-        super.init(frame: NSRect(x: 0, y: 0, width: 400, height: 600))
+        super.init(frame: NSRect(x: 0, y: 0, width: PanelContentView.preferredWidth, height: 600))
         buildUI()
         refreshTimer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] _ in
             guard let self else { return }
@@ -4655,6 +5491,17 @@ final class PanelContentView: NSView, NSSearchFieldDelegate, NSMenuDelegate {
         swapChip.setHuggingPriority(.required, for: .horizontal)
         heroRight.addArrangedSubview(swapChip)
 
+        flushButton = ClosureButton(title: "Flush")
+        flushButton.bezelStyle = .inline
+        flushButton.isBordered = false
+        flushButton.controlSize = .small
+        flushButton.font = uiFont(10.5, .medium)
+        flushButton.contentTintColor = .controlAccentColor
+        flushButton.toolTip = "Free model memory — unload Ollama models and stop the servers this panel started"
+        flushButton.onAction = { [weak self] in self?.beginFlush() }
+        flushButton.isHidden = true
+        heroRight.addArrangedSubview(flushButton)
+
         hero.addView(heroLeft, in: .leading)
         hero.addView(heroRight, in: .trailing)
         addFull(hero, to: run, after: 10)
@@ -4704,6 +5551,17 @@ final class PanelContentView: NSView, NSSearchFieldDelegate, NSMenuDelegate {
         statsLabel.maximumNumberOfLines = 1
         addFull(statsLabel, to: run, after: 10)
 
+        // flush — inline confirmation, shown only when a flush would stop a server the panel
+        // didn't start (see `makeFlushConfirmRow`)
+        flushSection = NSStackView()
+        flushSection.orientation = .vertical
+        flushSection.alignment = .leading
+        flushSection.spacing = 6
+        flushSection.isHidden = true
+        flushRows = makeRowStack()
+        addFull(flushSection, to: run, after: 10)
+        addFull(flushRows, to: flushSection, after: 0)
+
         // recent — favorites and last used, one click to load again
         recentSection = NSStackView()
         recentSection.orientation = .vertical
@@ -4718,19 +5576,7 @@ final class PanelContentView: NSView, NSSearchFieldDelegate, NSMenuDelegate {
         addFull(recentRows, to: recentSection, after: 0)
 
         // backend sections
-        ejectAllButton = ClosureButton(title: "Eject All")
-        ejectAllButton.bezelStyle = .inline
-        ejectAllButton.isBordered = false
-        ejectAllButton.controlSize = .small
-        ejectAllButton.font = uiFont(10.5, .medium)
-        ejectAllButton.contentTintColor = .controlAccentColor
-        ejectAllButton.toolTip = "Unload every Ollama model from memory"
-        ejectAllButton.onAction = { [weak self] in
-            self?.appDelegate?.flushAll()
-            self?.rebuild()
-        }
-
-        for (title, accessory) in [("OLLAMA", ejectAllButton as NSView?), ("MLX SERVERS", nil), ("SPLASH", nil)] {
+        for (title, accessory) in [("OLLAMA", nil as NSView?), ("MLX SERVERS", nil), ("SPLASH", nil)] {
             let line = hairline()
             addFull(line, to: run, after: 10)
             let (header, meta) = makeSectionHeader(title, accessory: accessory)
@@ -5036,42 +5882,28 @@ final class PanelContentView: NSView, NSSearchFieldDelegate, NSMenuDelegate {
         chevron.widthAnchor.constraint(equalToConstant: 12).isActive = true
         h.addView(chevron, in: .leading)
 
-        // the org gives way first (shortened, then dropped), then the name shortens in the middle
+        // Preserve the complete repo ID; only its clip narrows alongside the fixed metadata.
         let badge = uiLabel(r.format.rawValue, 8.5, .bold, .secondaryLabelColor, mono: true)
         let mark = have ? uiLabel("on disk", 9.5, .semibold, .systemGreen) : nil
         let age = r.createdAt.map { " · " + PanelContentView.ago($0) } ?? ""
         let detail = uiLabel("\(AppDelegate.formatCount(r.downloads)) ↓\(age)", 10.5, .regular, .secondaryLabelColor, mono: true)
-        let listWidth = libList.bounds.width > 0 ? libList.bounds.width : 368
-        let fixed = 8 + 10 + 12 + 6 * 4 + badge.fittingSize.width + (mark?.fittingSize.width ?? -6) + detail.fittingSize.width
-        let room = listWidth - fixed - 4
         let parts = r.id.split(separator: "/", maxSplits: 1).map(String.init)
         let nameAttrs: [NSAttributedString.Key: Any] = [.font: uiFont(12.5), .foregroundColor: NSColor.labelColor]
         let orgAttrs: [NSAttributedString.Key: Any] = [.font: uiFont(12), .foregroundColor: NSColor.tertiaryLabelColor]
         let repoName = parts.last ?? r.id
-        let nameWidth = (repoName as NSString).size(withAttributes: nameAttrs).width
-        var org = parts.count == 2 ? parts[0] + "/" : ""
-        let orgRoom = room - nameWidth
-        if !org.isEmpty, (org as NSString).size(withAttributes: orgAttrs).width > orgRoom {
-            org = orgRoom < 44 ? "" : {
-                var cut = parts[0]
-                while !cut.isEmpty, ((cut + "…/") as NSString).size(withAttributes: orgAttrs).width > orgRoom { cut.removeLast() }
-                return cut.isEmpty ? "" : cut + "…/"
-            }()
-        }
+        let org = parts.count == 2 ? parts[0] + "/" : ""
         let middle = NSMutableParagraphStyle()
-        middle.lineBreakMode = .byTruncatingMiddle
+        middle.lineBreakMode = .byClipping
         let text = NSMutableAttributedString(string: org, attributes: orgAttrs)
         text.append(NSAttributedString(string: repoName, attributes: nameAttrs))
         text.addAttribute(.paragraphStyle, value: middle, range: NSRange(location: 0, length: text.length))
         let name = NSTextField(labelWithAttributedString: text)
-        name.maximumNumberOfLines = 1
-        name.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         let rel = RelativeDateTimeFormatter()
         rel.unitsStyle = .short
         name.toolTip = "\(r.id)\n\(r.downloads) downloads · \(r.likes) likes"
             + (r.createdAt.map { "\ncreated \(rel.localizedString(for: $0, relativeTo: Date()))" } ?? "")
             + (have ? "\nAlready on disk (see above)" : "")
-        h.addView(name, in: .leading)
+        h.addView(row.makeNameClip(name), in: .leading)
 
         badge.wantsLayer = true
         badge.layer?.cornerRadius = 3.5
@@ -5250,7 +6082,7 @@ final class PanelContentView: NSView, NSSearchFieldDelegate, NSMenuDelegate {
             ollamaMetaLabel.stringValue = "offline"
             ollamaMetaLabel.textColor = .systemOrange
         }
-        ejectAllButton.isHidden = model.loaded.count < 2
+        updateFlush()
         let mlxRunning = model.mlxServers.filter { $0.running }
         setMeta(mlxMetaLabel, running: mlxRunning.count, known: model.mlxServers.count,
                 gb: mlxRunning.reduce(0) { $0 + ($1.weightsGB > 0 ? $1.weightsGB : $1.rssGB) })
@@ -5275,7 +6107,6 @@ final class PanelContentView: NSView, NSSearchFieldDelegate, NSMenuDelegate {
         if sig != lastRowSig {
             lastRowSig = sig
             rowCache.removeAll()
-            loadPicks.removeAll()
             swapRows(recentRows, specs: recentSpecs)
             swapRows(ollamaRows, specs: ollamaSpecs)
             swapRows(mlxRows, specs: mlxSpecs)
@@ -5330,7 +6161,8 @@ final class PanelContentView: NSView, NSSearchFieldDelegate, NSMenuDelegate {
         }
         if tabControl.label(forSegment: Tab.library.rawValue) != lib { tabControl.setLabel(lib, forSegment: Tab.library.rawValue) }
         var eng = "Engines"
-        if let j = model.engineJob, !j.failed { eng = "Engines · …" }
+        let active = model.engineJobs.values.lazy.filter { !$0.failed }.count
+        if active > 0 { eng = active == 1 ? "Engines · …" : "Engines · \(active) active" }
         else {
             let n = model.engines.values.filter(\.updateAvailable).count
             if n > 0 { eng = "Engines · ↑\(n)" }
@@ -5443,9 +6275,11 @@ final class PanelContentView: NSView, NSSearchFieldDelegate, NSMenuDelegate {
             let st = model.engines[k]
             sig += "\(k):\(st?.installed ?? false):\(st?.version ?? ""):\(st?.updateText ?? ""):\(app.engineUse(k).text):"
             sig += "\(app.engineBlocker(k, removing: false) ?? ""):\(app.engineBlocker(k, removing: true) ?? "");"
+            if let j = model.engineJobs[k] {
+                sig += "job:\(j.id):\(j.action):\(j.step):\(j.failed):\(j.error ?? "");"
+            }
         }
-        if let j = model.engineJob { sig += "job:\(j.kind):\(j.step):\(j.failed):\(j.error ?? "")" }
-        if let p = pendingEngineRemoval { sig += "rm:\(p.kind):\(p.plan != nil):\(p.busy):\(p.error ?? "")" }
+        if let p = pendingEngineRemoval { sig += "rm:\(p.id):\(p.kind):\(p.plan != nil):\(p.busy):\(p.error ?? "")" }
         guard sig != engSig else { return }
         engSig = sig
 
@@ -5468,7 +6302,7 @@ final class PanelContentView: NSView, NSSearchFieldDelegate, NSMenuDelegate {
     private func makeEngineRow(_ st: EngineState) -> NSView {
         guard let app = appDelegate else { return NSView() }
         let k = st.kind
-        let job = model.engineJob.flatMap { $0.kind == k ? $0 : nil }
+        let job = model.engineJobs[k]
         let use = app.engineUse(k)
         let row = HoverRowView(height: 46)
         let h = hstack()
@@ -5568,9 +6402,11 @@ final class PanelContentView: NSView, NSSearchFieldDelegate, NSMenuDelegate {
         if let job, job.failed {
             let b = rowButton("Dismiss")
             b.onAction = { [weak self] in
-                self?.model.engineJob = nil
-                self?.engSig = ""
-                self?.updateEngines()
+                guard let self, self.model.engineJobs[k]?.id == job.id,
+                      self.model.engineJobs[k]?.failed == true else { return }
+                self.model.engineJobs[k] = nil
+                self.engSig = ""
+                self.updateEngines()
             }
             h.addView(b, in: .trailing)
         } else if job == nil, !st.installed || (st.managed && st.updateAvailable) {
@@ -5615,7 +6451,7 @@ final class PanelContentView: NSView, NSSearchFieldDelegate, NSMenuDelegate {
         menu.addItem(title)
         guard let app = appDelegate else { return menu }
         let k = st.kind
-        let idle = model.engineJob.map(\.failed) ?? true
+        let idle = model.engineJobs[k]?.failed ?? true
         if st.installed, !st.updateAvailable, st.managed {
             let again = k == .splish ? "Rebuild" : "Reinstall"
             if k == .splish || k == .mlx {
@@ -5633,14 +6469,15 @@ final class PanelContentView: NSView, NSSearchFieldDelegate, NSMenuDelegate {
         if let url = URL(string: k.homepage) {
             menu.addItem(menuItem(k == .splish ? "Open Commits on GitHub" : "Open Release Notes") { NSWorkspace.shared.open(url) })
         }
-        if FileManager.default.fileExists(atPath: AppDelegate.engineLogPath) {
+        let logPath = AppDelegate.engineLogPath(k)
+        if FileManager.default.fileExists(atPath: logPath) {
             menu.addItem(menuItem("Show Last Install Log") {
-                NSWorkspace.shared.open(URL(fileURLWithPath: AppDelegate.engineLogPath))
+                NSWorkspace.shared.open(URL(fileURLWithPath: logPath))
             })
         }
         if st.installed {
             menu.addItem(.separator())
-            let item = menuItem("Remove \(k.rawValue)…", enabled: st.managed && idle) { [weak self] in self?.askRemoveEngine(k) }
+            let item = menuItem("Remove \(k.rawValue)…", enabled: st.managed && idle && pendingEngineRemoval?.busy != true) { [weak self] in self?.askRemoveEngine(k) }
             if !st.managed { item.toolTip = "Installed outside the panel — remove it the way it was installed" }
             menu.addItem(item)
         }
@@ -5648,12 +6485,14 @@ final class PanelContentView: NSView, NSSearchFieldDelegate, NSMenuDelegate {
     }
 
     private func askRemoveEngine(_ k: EngineKind) {
-        pendingEngineRemoval = PendingEngineRemoval(kind: k)
+        guard pendingEngineRemoval?.busy != true else { return }
+        let pending = PendingEngineRemoval(kind: k)
+        pendingEngineRemoval = pending
         engSig = ""
         updateEngines()
         fitHeight()
         appDelegate?.planEngineRemoval(k) { [weak self] plan in
-            guard let self, self.pendingEngineRemoval?.kind == k else { return }
+            guard let self, self.pendingEngineRemoval?.id == pending.id else { return }
             self.pendingEngineRemoval?.plan = plan
             self.engSig = ""
             self.updateEngines()
@@ -5665,6 +6504,7 @@ final class PanelContentView: NSView, NSSearchFieldDelegate, NSMenuDelegate {
     private func makeEngineRemovalRow(_ st: EngineState, _ p: PendingEngineRemoval) -> NSView {
         guard let app = appDelegate else { return NSView() }
         let k = st.kind
+        let job = model.engineJobs[k]
         let fmt = PanelContentView.formatBytes
         let blocker = app.engineBlocker(k, removing: true)
         let row = HoverRowView(height: 70)
@@ -5700,7 +6540,7 @@ final class PanelContentView: NSView, NSSearchFieldDelegate, NSMenuDelegate {
             lines.append("Working out what goes…")
         }
         if let err = p.error { lines = [err]; noteColor = .systemOrange }
-        else if p.busy { lines = [model.engineJob?.step ?? "Removing…"] }
+        else if p.busy { lines = [job?.step ?? "Removing…"] }
         else if let blocker { lines = [blocker]; noteColor = .systemOrange }
 
         let title = uiLabel(titleText, 12, .semibold)
@@ -5720,23 +6560,28 @@ final class PanelContentView: NSView, NSSearchFieldDelegate, NSMenuDelegate {
         let cancel = rowButton(p.error == nil ? "Cancel" : "Close", width: 54)
         cancel.isEnabled = !p.busy
         cancel.onAction = { [weak self] in
-            self?.pendingEngineRemoval = nil
-            if self?.model.engineJob?.failed == true { self?.model.engineJob = nil }
-            self?.engSig = ""
-            self?.updateEngines()
-            self?.fitHeight()
+            guard let self, self.pendingEngineRemoval?.id == p.id,
+                  self.pendingEngineRemoval?.busy == false else { return }
+            self.pendingEngineRemoval = nil
+            if let job, job.failed, self.model.engineJobs[k]?.id == job.id {
+                self.model.engineJobs[k] = nil
+            }
+            self.engSig = ""
+            self.updateEngines()
+            self.fitHeight()
         }
         let remove = rowButton("Remove", width: 58)
         remove.contentTintColor = .systemRed
         remove.hasDestructiveAction = true
         remove.isEnabled = blocker == nil && p.plan != nil && !p.busy && p.error == nil
         remove.onAction = { [weak self, weak app] in
-            guard let self, let app else { return }
+            guard let self, let app, self.pendingEngineRemoval?.id == p.id,
+                  self.pendingEngineRemoval?.busy == false, self.pendingEngineRemoval?.error == nil else { return }
             self.pendingEngineRemoval?.busy = true
             self.engSig = ""
             self.updateEngines()
             app.removeEngine(k) { [weak self] error in
-                guard let self else { return }
+                guard let self, self.pendingEngineRemoval?.id == p.id else { return }
                 if let error {
                     self.pendingEngineRemoval?.busy = false
                     self.pendingEngineRemoval?.error = error
@@ -5894,7 +6739,7 @@ final class PanelContentView: NSView, NSSearchFieldDelegate, NSMenuDelegate {
         var sig = "\(mode)|\(query)|\(snap.scannedAt.timeIntervalSince1970)|"
         for m in favs + rest {
             let st = stats(m)
-            sig += "\(m.key):\(st?.favorite == true):\(live.contains(m.key)):\(st?.lastUsed.map { PanelContentView.ago($0) } ?? "-");"
+            sig += "\(m.key):\(st?.favorite == true):\(live.contains(m.key)):\(st?.lastUsed.map { PanelContentView.ago($0) } ?? "-"):\(st?.contextWindowTokens ?? 0);"
         }
         if let p = pendingDelete, let m = snap.models.first(where: { $0.key == p.key }) {
             let blockers = m.instances.filter { p.ids.contains($0.id) }.compactMap { app.deleteBlocker($0) }
@@ -6024,12 +6869,10 @@ final class PanelContentView: NSView, NSSearchFieldDelegate, NSMenuDelegate {
         h.addView(star, in: .leading)
 
         let middle = NSMutableParagraphStyle()
-        middle.lineBreakMode = .byTruncatingMiddle
+        middle.lineBreakMode = .byClipping
         let name = NSTextField(labelWithAttributedString: NSAttributedString(string: m.name, attributes: [
             .font: uiFont(12.5), .foregroundColor: NSColor.labelColor, .paragraphStyle: middle,
         ]))
-        name.maximumNumberOfLines = 1
-        name.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         var tip = [m.name] + m.instances.map { "\($0.place): \($0.ref)" }
         if let st, st.loadCount > 0 || st.secondsLoaded > 0 {
             tip.append(String(format: "Loaded %d× · %.1f h in memory · peak %.1f GB", st.loadCount, st.secondsLoaded / 3600, st.peakGB))
@@ -6037,7 +6880,7 @@ final class PanelContentView: NSView, NSSearchFieldDelegate, NSMenuDelegate {
         if let used = st?.lastUsed { tip.append("Last used \(PanelContentView.ago(used)) ago") }
         else { tip.append("Not used since tracking started") }
         name.toolTip = tip.joined(separator: "\n")
-        h.addView(name, in: .leading)
+        h.addView(row.makeNameClip(name), in: .leading)
 
         if live {
             let dot = NSView()
@@ -6087,6 +6930,81 @@ final class PanelContentView: NSView, NSSearchFieldDelegate, NSMenuDelegate {
         (item.representedObject as? MenuAction)?.run()
     }
 
+    private func contextWindowMenu(_ model: LibraryModel) -> NSMenuItem {
+        let item = NSMenuItem(title: "Context Window", action: nil, keyEquivalent: "")
+        guard let app = appDelegate else { item.isEnabled = false; return item }
+        let supported = model.instances.contains { $0.backend == .ollama || $0.backend == .splash || $0.backend == .hf }
+        guard supported else {
+            item.title = "Context Window — MLX engine-managed"
+            item.isEnabled = false
+            item.toolTip = "The MLX server has no context-window launch setting. Its max-tokens option limits reply length."
+            return item
+        }
+        let selected = app.store.stats(model.key)?.contextWindowTokens
+        item.title += " — " + (selected.map { AppDelegate.formatTokens($0) } ?? "Engine default")
+        let menu = NSMenu()
+        menu.autoenablesItems = false
+        let automatic = menuItem("Engine default") { [weak app] in app?.setContextWindow(nil, for: model) }
+        automatic.state = selected == nil ? .on : .off
+        menu.addItem(automatic)
+        let presets = [4_096, 8_192, 16_384, 32_768, 65_536, 131_072, 262_144]
+        for tokens in presets {
+            let choice = menuItem(AppDelegate.formatTokens(tokens)) { [weak app] in
+                app?.setContextWindow(tokens, for: model)
+            }
+            choice.state = selected == tokens ? .on : .off
+            menu.addItem(choice)
+        }
+        let custom = menuItem("Custom…") { [weak self] in self?.editContextWindow(model) }
+        custom.state = selected.map { presets.contains($0) ? .off : .on } ?? .off
+        menu.addItem(custom)
+        menu.addItem(.separator())
+        let note = NSMenuItem(title: "Next panel-managed load · saved servers unchanged", action: nil, keyEquivalent: "")
+        note.isEnabled = false
+        menu.addItem(note)
+        if model.instances.contains(where: { $0.backend == .mlx }) {
+            let mlx = NSMenuItem(title: "MLX copies remain engine-managed", action: nil, keyEquivalent: "")
+            mlx.isEnabled = false
+            menu.addItem(mlx)
+        }
+        item.submenu = menu
+        return item
+    }
+
+    private static func parseContextWindow(_ input: String) -> Int? {
+        var number = input.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        let multiplier: Int
+        if number.hasSuffix("K") { multiplier = 1_024; number.removeLast() }
+        else if number.hasSuffix("M") { multiplier = 1_048_576; number.removeLast() }
+        else { multiplier = 1 }
+        guard let value = Int(number), value > 0 else { return nil }
+        let (tokens, overflow) = value.multipliedReportingOverflow(by: multiplier)
+        return overflow ? nil : tokens
+    }
+
+    private func editContextWindow(_ model: LibraryModel) {
+        guard let app = appDelegate else { return }
+        let alert = NSAlert()
+        alert.messageText = "Context window for \(model.name)"
+        let explanation = "Enter tokens, for example 32768 or 32K. Applies on the next panel-managed load; saved servers stay unchanged. Larger windows use more memory and cannot extend the model's supported context."
+        alert.informativeText = explanation
+        alert.addButton(withTitle: "Save")
+        alert.addButton(withTitle: "Cancel")
+        let input = NSTextField(frame: NSRect(x: 0, y: 0, width: 300, height: 24))
+        input.placeholderString = "Tokens, e.g. 32K"
+        input.stringValue = app.store.stats(model.key)?.contextWindowTokens.map(String.init) ?? ""
+        alert.accessoryView = input
+        alert.window.initialFirstResponder = input
+        while alert.runModal() == .alertFirstButtonReturn {
+            guard let tokens = PanelContentView.parseContextWindow(input.stringValue) else {
+                alert.informativeText = "Enter a positive whole token count, optionally ending in K or M.\n\n" + explanation
+                continue
+            }
+            app.setContextWindow(tokens, for: model)
+            break
+        }
+    }
+
     private func libraryMenu(_ m: LibraryModel, live: Bool) -> NSMenu {
         let menu = NSMenu()
         menu.autoenablesItems = false
@@ -6102,6 +7020,7 @@ final class PanelContentView: NSView, NSSearchFieldDelegate, NSMenuDelegate {
         for i in m.instances {
             menu.addItem(menuItem("Load in \(label(i))", enabled: !live) { [weak app] in app?.loadInstance(i) })
         }
+        menu.addItem(contextWindowMenu(m))
         menu.addItem(.separator())
         let fav = app.store.isFavorite(m.key)
         menu.addItem(menuItem(fav ? "Remove from Favorites" : "Add to Favorites") { [weak app] in
@@ -6264,6 +7183,93 @@ final class PanelContentView: NSView, NSSearchFieldDelegate, NSMenuDelegate {
         appDelegate?.contentHeightChanged(h, for: self)
     }
 
+    // MARK: flush
+
+    private func updateFlush() {
+        let plan = appDelegate?.flushPlan()
+        flushButton.isHidden = plan?.isEmpty ?? true
+        guard flushConfirming, let plan else { flushSection.isHidden = true; return }
+        let extent = plan.external.map(\.label).joined(separator: ", ")
+        let sig = "\(plan.summary)|\(extent)|\(String(format: "%.1f", plan.panelGB + plan.externalGB))"
+        if sig != flushSig {
+            flushSig = sig
+            flushRows.arrangedSubviews.forEach { $0.removeFromSuperview() }
+            let row = makeFlushConfirmRow(plan)
+            flushRows.addArrangedSubview(row)
+            row.widthAnchor.constraint(equalTo: flushRows.widthAnchor).isActive = true
+        }
+        flushSection.isHidden = false
+    }
+
+    private func beginFlush() {
+        guard let app = appDelegate else { return }
+        let plan = app.flushPlan()
+        guard !plan.isEmpty else { return }
+        if plan.external.isEmpty {
+            app.performFlush(plan, includeExternal: false)   // everything is the panel's: just do it
+        } else {
+            flushConfirming = true
+            rebuild()
+        }
+    }
+
+    private func makeFlushConfirmRow(_ plan: FlushPlan) -> NSView {
+        let row = HoverRowView(height: 56)
+        row.layer?.backgroundColor = NSColor.systemOrange.withAlphaComponent(0.10).cgColor
+        row.layer?.borderWidth = 0.5
+        row.layer?.borderColor = NSColor.systemOrange.withAlphaComponent(0.35).cgColor
+
+        let title = uiLabel(String(format: "Flush — frees %.1f GB", plan.panelGB + plan.externalGB),
+                            12, .semibold)
+        title.lineBreakMode = .byTruncatingTail
+        let extent = plan.external.map(\.label).joined(separator: ", ")
+        let noteLabel = uiLabel("Also stops (not the panel's): \(extent)", 10.5, .regular, .secondaryLabelColor)
+        noteLabel.lineBreakMode = .byTruncatingTail
+        noteLabel.toolTip = "\(plan.summary)\nAlso stops (not the panel's): \(extent)"
+        let text = NSStackView(views: [title, noteLabel])
+        text.orientation = .vertical
+        text.alignment = .leading
+        text.spacing = 2
+        for v in [title, noteLabel] { v.setContentCompressionResistancePriority(.defaultLow, for: .horizontal) }
+
+        let cancel = rowButton("Cancel", width: 54)
+        cancel.onAction = { [weak self] in self?.flushConfirming = false; self?.rebuild() }
+        let panelOnly = rowButton("Panel only", width: 78)
+        panelOnly.onAction = { [weak self] in
+            guard let self, let app = self.appDelegate else { return }
+            self.flushConfirming = false
+            app.performFlush(app.flushPlan(), includeExternal: false)
+            self.rebuild()
+        }
+        let all = rowButton("Stop all", width: 66)
+        all.contentTintColor = .systemRed
+        all.hasDestructiveAction = true
+        all.onAction = { [weak self] in
+            guard let self, let app = self.appDelegate else { return }
+            self.flushConfirming = false
+            app.performFlush(app.flushPlan(), includeExternal: true)
+            self.rebuild()
+        }
+
+        let h = hstack()
+        h.alignment = .centerY
+        h.spacing = 6
+        h.edgeInsets = NSEdgeInsets(top: 6, left: 10, bottom: 6, right: 8)
+        h.translatesAutoresizingMaskIntoConstraints = false
+        h.addView(text, in: .leading)
+        h.addView(cancel, in: .trailing)
+        h.addView(panelOnly, in: .trailing)
+        h.addView(all, in: .trailing)
+        row.addSubview(h)
+        NSLayoutConstraint.activate([
+            h.topAnchor.constraint(equalTo: row.topAnchor),
+            h.bottomAnchor.constraint(equalTo: row.bottomAnchor),
+            h.leadingAnchor.constraint(equalTo: row.leadingAnchor),
+            h.trailingAnchor.constraint(equalTo: row.trailingAnchor),
+        ])
+        return row
+    }
+
     // MARK: row specs
 
     private func placeholder(_ key: String, _ title: String, hint: String) -> RowSpec {
@@ -6293,23 +7299,35 @@ final class PanelContentView: NSView, NSSearchFieldDelegate, NSMenuDelegate {
                 let secs = Int(exp.timeIntervalSinceNow)
                 if secs > 0 { detail = PanelContentView.ejectCountdown(secs) } else { ejecting = true; detail = "Ejecting…" }
             }
+            let act = AppDelegate.activity(for: m, slots: model.ollamaSlots)
             var info = m.name
             if let ctx = m.contextLength { info += "\ncontext \(AppDelegate.formatTokens(ctx))" }
+            if let act {
+                if let t = act.total, t > 0, let c = act.contextTokens {
+                    info += "\nprompt \(tok(t)) of \(AppDelegate.formatTokens(c)) context"
+                }
+                if let cr = act.cacheReused { info += "\nprefix cache reused \(pct(cr))" }
+                if act.truncated { info += "\nprompt was truncated to fit the context" }
+                if let l = act.last, l.outputTokens > 0 { info += "\nlast reply \(tok(l.outputTokens)) tokens" }
+            }
             specs.append(RowSpec(key: "ollama:\(m.name)", kind: .model(ModelRow(
                 dot: .systemGreen, pulse: ejecting, name: shortModelName(m.name),
                 size: String(format: "%.1f GB", m.sizeGB), detail: detail,
                 action: RowAction(title: "Eject", enabled: !ejecting,
                                   tooltip: ejecting ? "Unloading…" : "Unload from memory",
                                   run: { [weak self] in self?.appDelegate?.unloadModel(m.name) }),
-                info: info))))
+                info: info, activity: ollamaRowActivity(act)))))
         }
         let loadedNames = Set(model.loaded.map { $0.name })
         let loadable = model.installed.filter { !loadedNames.contains($0) }.sorted()
         if !loadable.isEmpty, let app = appDelegate {
-            let star = { app.isFavorite(.ollama, $0) }
-            specs.append(RowSpec(key: "ollama-load|\(loadable.map { (star($0) ? "*" : "") + $0 }.joined(separator: "|"))", kind: .load(
-                names: loadable, tooltip: "Load into memory for 30 minutes", star: star,
-                pick: { [weak self] in self?.appDelegate?.loadModel($0) })))
+            let choices = loadable.map { name in
+                LoadChoice(id: name, title: shortModelName(name), tooltip: name,
+                           favorite: app.isFavorite(.ollama, name),
+                           run: { [weak self] in self?.appDelegate?.loadModel(name) })
+            }
+            specs.append(RowSpec(key: "ollama-load", kind: .load(
+                models: choices, servers: [], tooltip: "Load into memory for 30 minutes")))
         }
         return specs
     }
@@ -6318,56 +7336,57 @@ final class PanelContentView: NSView, NSSearchFieldDelegate, NSMenuDelegate {
         var specs = buildMlxServerSpecs()
         let served = Set(model.mlxServers.filter(\.running).compactMap(\.modelPath))
         let cached = model.mlxCached.filter { !served.contains($0.path) }
-        if !cached.isEmpty, let app = appDelegate {
-            let byRepo = Dictionary(cached.map { ($0.repo, $0) }, uniquingKeysWith: { a, _ in a })
-            let star = { (repo: String) in byRepo[repo].map { app.isFavorite(.mlx, $0.path) } ?? false }
-            specs.append(RowSpec(key: "mlx-load|\(cached.map { (star($0.repo) ? "*" : "") + $0.repo }.joined(separator: "|"))", kind: .load(
-                names: cached.map(\.repo),
-                tooltip: "Serve a downloaded MLX model on :\(AppDelegate.panelMlxPort) — replaces the model running there",
-                star: star,
-                pick: { [weak self] repo in
-                    guard let m = byRepo[repo] else { return }
+        if let app = appDelegate {
+            let choices = cached.map { m in
+                LoadChoice(id: m.path, title: shortModelName(m.repo), tooltip: m.repo,
+                           favorite: app.isFavorite(.mlx, m.path),
+                           run: { [weak self] in
                     self?.appDelegate?.serveInMlx(path: m.path, repo: m.repo, server: m.server)
-                })))
+                })
+            }
+            let saved = model.mlxServers.filter { $0.configured && !$0.running }.map { srv in
+                LoadChoice(id: "\(srv.name)|\(srv.port)|\(srv.binary)|\(srv.args.joined(separator: "\u{0}"))",
+                           title: "Start \(srv.name) · :\(srv.port)",
+                           tooltip: ([srv.binary] + srv.args).joined(separator: " "),
+                           run: { [weak self] in self?.appDelegate?.startMlx(srv) })
+            }
+            if !choices.isEmpty || !saved.isEmpty {
+                specs.append(RowSpec(key: "mlx-load", kind: .load(
+                    models: choices, servers: saved,
+                    tooltip: "Load a downloaded model or start a saved server with its original settings")))
+            }
         }
         return specs
     }
 
     private func buildMlxServerSpecs() -> [RowSpec] {
-        if model.mlxServers.isEmpty {
-            return [placeholder("mlx-empty", "No MLX servers",
-                                hint: "Pick a model below, or configure servers in mlx_servers.json (see README).")]
+        let running = model.mlxServers.filter(\.running)
+        if running.isEmpty {
+            return [placeholder("mlx-empty", "No MLX servers running",
+                                hint: "Load a downloaded model or start a saved server from the menu below.")]
         }
-        return model.mlxServers.compactMap { srv -> RowSpec? in
+        return running.map { srv in
             var info = "\(srv.name)\nport \(srv.port)" + (srv.pid.map { "\npid \($0)" } ?? "")
             if let path = srv.modelPath { info += "\n\(path)" }
             if srv.panel { info += "\nPanel slot — picking another model replaces it" }
-            if srv.running {
-                let gb = srv.weightsGB > 0 ? srv.weightsGB : srv.rssGB
-                return RowSpec(key: "mlx:\(srv.name):\(srv.port)", kind: .model(ModelRow(
-                    dot: .systemPurple, name: shortModelName(srv.name), port: srv.port,
-                    size: gb > 0 ? String(format: "%.1f GB", gb) : "",
-                    action: RowAction(title: "Stop", tooltip: "Stop server",
-                                      run: { [weak self] in self?.appDelegate?.stopMlx(srv) }),
-                    info: info)))
-            } else if srv.configured {
-                return RowSpec(key: "mlx:\(srv.name):\(srv.port)", kind: .model(ModelRow(
-                    dot: .systemGray, name: shortModelName(srv.name), port: srv.port, detail: "Stopped",
-                    action: RowAction(title: "Start", tooltip: "Start server",
-                                      run: { [weak self] in self?.appDelegate?.startMlx(srv) }),
-                    info: info)))
-            }
-            return nil // unconfigured, not running: invisible, as before
+            let gb = srv.weightsGB > 0 ? srv.weightsGB : srv.rssGB
+            return RowSpec(key: "mlx:\(srv.pid.map(String.init) ?? "\(srv.name):\(srv.port)")", kind: .model(ModelRow(
+                dot: .systemPurple, name: shortModelName(srv.name), port: srv.port,
+                size: gb > 0 ? String(format: "%.1f GB", gb) : "", detail: "MLX",
+                action: RowAction(title: "Stop", tooltip: "Stop server",
+                                  run: { [weak self] in self?.appDelegate?.stopMlx(srv) }),
+                info: info, activity: mlxRowActivity(srv.activity))))
         }
     }
 
     private func buildSplashSpecs() -> [RowSpec] {
         var specs: [RowSpec] = []
-        if model.splashServers.isEmpty {
-            specs.append(placeholder("splash-empty", "No Splash servers",
-                                     hint: "Run “splash serve”, add a LaunchAgent, or pick a model below."))
+        let running = model.splashServers.filter(\.running)
+        if running.isEmpty {
+            specs.append(placeholder("splash-empty", "No Splash / Splish servers running",
+                                     hint: "Load a model or start a saved server from the menu below."))
         }
-        for srv in model.splashServers {
+        for srv in running {
             var info = [srv.displayName, "port \(srv.port)"]
             if let pid = srv.pid { info.append("pid \(pid)") }
             if let ctx = srv.contextTokens { info.append("context \(AppDelegate.formatTokens(ctx))") }
@@ -6378,39 +7397,52 @@ final class PanelContentView: NSView, NSSearchFieldDelegate, NSMenuDelegate {
                 info.append("agent model: \(agent)")
             }
             if let log = srv.lastLog { info.append(log) }
-
-            guard srv.running else {
-                let blocker = model.splashServers.first { $0.running && $0.port == srv.port }
-                specs.append(RowSpec(key: "splash:\(srv.id):stopped", kind: .model(ModelRow(
-                    dot: .systemGray, name: srv.shortName, port: srv.port, detail: "Stopped",
-                    action: RowAction(
-                        title: blocker == nil ? "Start" : "Switch",
-                        tooltip: blocker.map { "Stop \($0.shortName) and start this on :\(srv.port)" }
-                            ?? "Start via launchd",
-                        run: { [weak self] in self?.appDelegate?.startSplash(srv) }),
-                    info: info.joined(separator: "\n")))))
-                continue
+            if let mt = srv.metrics {
+                if let t = mt.ttftP50 { info.append(String(format: "TTFT p50 %.1fs", t / 1000)) }
+                if let t = mt.ttftP95 { info.append(String(format: "TTFT p95 %.1fs", t / 1000)) }
+                if let i = mt.itlP50 { info.append(String(format: "inter-token p50 %.0f ms", i)) }
+                if let d = mt.draftAcceptance, d > 0 { info.append("draft acceptance \(pct(d))") }
+                if let r = mt.cacheReusedTokens, r > 0 { info.append("cache reused \(tok(r)) tokens") }
+                if let th = mt.thermal { info.append("thermal \(th)") }
+                if let mp = mt.memoryPressure, mp != "normal" { info.append("memory pressure \(mp)") }
+                if let w = mt.oldestWaitMs, w > 0 { info.append("oldest wait \(Int(w)) ms") }
+                if let up = mt.uptime { info.append("up \(durText(up))") }
             }
-            let detail = srv.ready ? (srv.busy ? "Busy" : (srv.engine == "Splish" ? "Splish" : ""))
-                                   : (srv.lastLog.map { _ in "Starting…" } ?? "Starting…")
+
+            let detail = srv.ready ? "\(srv.engine)\(srv.busy ? " · Busy" : "")"
+                                   : "\(srv.engine) · Starting…"
             specs.append(RowSpec(key: "splash:\(srv.id):\(srv.ready ? "up" : "starting")", kind: .model(ModelRow(
                 dot: srv.ready ? .systemTeal : .systemOrange, pulse: !srv.ready,
                 name: srv.shortName, port: srv.port,
                 size: srv.memGB > 0 ? String(format: "%.1f GB", srv.memGB) : "", detail: detail,
                 action: RowAction(title: "Stop", tooltip: "Stop server",
                                   run: { [weak self] in self?.appDelegate?.stopSplash(srv) }),
-                info: info.joined(separator: "\n")))))
+                info: info.joined(separator: "\n"), activity: splashRowActivity(srv)))))
         }
-        let serving = Set(model.splashServers.filter(\.running).compactMap(\.model))
+        let serving = Set(running.compactMap { $0.model ?? $0.agentModel })
         let loadable = model.splashInstalled.filter { !serving.contains($0) }
-        if !loadable.isEmpty, let app = appDelegate {
-            let star = { app.isFavorite(.splash, $0) }
-            specs.append(RowSpec(key: "splash-load|\(loadable.map { (star($0) ? "*" : "") + $0 }.joined(separator: "|"))", kind: .load(
-                names: loadable,
-                tooltip: "Serve on :\(AppDelegate.panelSplashPort) — replaces the model running there"
-                    + (AppDelegate.splishRoot != nil ? " (with \(app.preferredSplashEngine) unless installed in only one)" : ""),
-                star: star,
-                pick: { [weak self] in self?.appDelegate?.loadSplashModel($0) })))
+        if let app = appDelegate {
+            let choices = loadable.map { name in
+                LoadChoice(id: name, title: shortModelName(name), tooltip: name,
+                           favorite: app.isFavorite(.splash, name),
+                           run: { [weak self] in self?.appDelegate?.loadSplashModel(name) })
+            }
+            let saved = model.splashServers.filter { $0.configured && !$0.running }.map { srv in
+                let blocker = running.first { $0.port == srv.port }
+                let verb = blocker == nil ? "Start" : "Switch to"
+                let label = srv.label == AppDelegate.panelSplashLabel ? "Panel" : srv.label!
+                var tooltip = "\(srv.agentModel ?? srv.engine)\nLaunchAgent \(srv.label!) — original launch settings"
+                if let blocker { tooltip += "\nStops \(blocker.shortName) on :\(srv.port)" }
+                return LoadChoice(id: srv.id,
+                                  title: "\(verb) \(srv.engine) · :\(srv.port) — \(label)",
+                                  tooltip: tooltip,
+                                  run: { [weak self] in self?.appDelegate?.startSplash(srv) })
+            }
+            if !choices.isEmpty || !saved.isEmpty {
+                specs.append(RowSpec(key: "splash-load", kind: .load(
+                    models: choices, servers: saved,
+                    tooltip: "Load a model or start a saved Splash / Splish server with its original settings")))
+            }
         }
         return specs
     }
@@ -6425,8 +7457,8 @@ final class PanelContentView: NSView, NSSearchFieldDelegate, NSMenuDelegate {
             switch spec.kind {
             case let .model(r):
                 view = ModelRowView(r)
-            case let .load(names, tooltip, star, pick):
-                view = makeLoadRow(names, tooltip: tooltip, star: star, pick: pick)
+            case let .load(models, servers, tooltip):
+                view = makeLoadRow(models, servers: servers, tooltip: tooltip)
             }
             view.wantsLayer = true
             if !reduceMotion, let layer = view.layer {
@@ -6445,11 +7477,8 @@ final class PanelContentView: NSView, NSSearchFieldDelegate, NSMenuDelegate {
         }
     }
 
-    private var loadPicks: [ObjectIdentifier: (String) -> Void] = [:]
-
     /// A pull-down whose fixed title is the action, so it never reads as a current selection.
-    private func makeLoadRow(_ names: [String], tooltip: String, star: (String) -> Bool,
-                             pick: @escaping (String) -> Void) -> NSView {
+    private func makeLoadRow(_ models: [LoadChoice], servers: [LoadChoice], tooltip: String) -> NSView {
         let wrap = hstack()
         wrap.alignment = .centerY
         wrap.edgeInsets = NSEdgeInsets(top: 2, left: 10, bottom: 2, right: 10)
@@ -6457,23 +7486,30 @@ final class PanelContentView: NSView, NSSearchFieldDelegate, NSMenuDelegate {
         popup.controlSize = .small
         popup.font = uiFont(11, .medium)
         popup.addItem(withTitle: "Load Model…")
-        // favorites first, starred
-        for name in names.filter(star) + names.filter({ !star($0) }) {
-            popup.addItem(withTitle: (star(name) ? "★ " : "") + shortModelName(name))
-            popup.lastItem?.representedObject = name
-            popup.lastItem?.toolTip = name
+        // Favorites first, without changing the order within either group.
+        for favorite in [true, false] {
+            for choice in models where choice.favorite == favorite {
+                let item = menuItem((favorite ? "★ " : "") + choice.title, choice.run)
+                item.toolTip = choice.tooltip
+                popup.menu?.addItem(item)
+            }
         }
-        popup.target = self
-        popup.action = #selector(loadPicked(_:))
+        if !servers.isEmpty {
+            if !models.isEmpty { popup.menu?.addItem(.separator()) }
+            let submenu = NSMenu()
+            submenu.autoenablesItems = false
+            for choice in servers {
+                let item = menuItem(choice.title, choice.run)
+                item.toolTip = choice.tooltip
+                submenu.addItem(item)
+            }
+            let saved = NSMenuItem(title: "Saved servers", action: nil, keyEquivalent: "")
+            saved.submenu = submenu
+            popup.menu?.addItem(saved)
+        }
         popup.toolTip = tooltip
-        loadPicks[ObjectIdentifier(popup)] = pick
         wrap.addView(popup, in: .trailing)
         return wrap
-    }
-
-    @objc private func loadPicked(_ sender: NSPopUpButton) {
-        guard let name = sender.selectedItem?.representedObject as? String else { return }
-        loadPicks[ObjectIdentifier(sender)]?(name)
     }
 }
 

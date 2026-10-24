@@ -14,12 +14,18 @@ A macOS menu-bar app for the local LLMs on your Mac. It shows what is loaded and
 
 **Running**
 - Total RAM used by local models, with a memory-pressure graph and the RAM, swap and compressed breakdown.
-- Loaded models per backend with their size, plus unload, start, stop and switch.
-- A *Recent* strip of favorites and recently used models, for one-click loading.
+- One row per running or starting server instance, with its engine, port, size and Stop action; loaded Ollama models have Eject. Separate active instances of the same model remain visible.
+- Stopped MLX and Splash/Splish configurations live under **Load Model… → Saved servers**, not as duplicate model rows. Starting a saved server preserves its original launch settings; Splash/Splish alternatives on an occupied port offer **Switch to**.
+- Long model names slide on hover to reveal the rest; tooltips keep the full name and details.
+- **Flush** to free model memory in one click. It unloads every loaded Ollama model and stops the servers this panel started; if a server it didn't start is running (a hand-run `splash serve`, or a LaunchAgent), it asks first and names it before stopping anything.
+- **Live activity on each loaded model.** While a prompt is being read, Ollama rows show a progress bar with the token count, prefill rate and an estimated time left, and MLX rows show their prompt-processing percentage; Splash rows show *Reading prompt* / *Generating* with its average rates. After a turn finishes the row keeps a short summary — prompt size, how much the prefix cache reused, prefill time and output speed — so a request that re-read a whole long conversation is obvious. Tooltips add the context window, truncation, thermal state and cache details.
+- A *Recent* strip of favorites and recently used models, for one-click loading. Models already running or starting are excluded.
 
 **Library**
 - Every model on disk in one list, merged across Ollama, the Hugging Face cache (MLX) and Splash installs. A model stored by several backends appears once.
 - Favorites (★), search, and an *Unused* filter.
+- Long names in both the local list and Hugging Face results slide on hover, keeping the full name and repository ID readable without moving the row's controls.
+- **Context Window** in a model's ⋯ menu: engine default, presets, or a custom token count for the next panel-managed Ollama, Splash or Splish load. See [Model context window](#model-context-window).
 - **Safe delete.** It shows exactly how much space a delete frees and asks for confirmation inline. It refuses to delete a model that is loaded, being served, or used by a LaunchAgent or a configured server.
 - Disk total that counts APFS clones once, and a warning when the same weights are stored twice.
 - **One search for your models and Hugging Face's.** Typing filters what's on disk; after a short pause (or Return) the same search runs on Hugging Face for GGUF and MLX text models, listed below your own with an *on disk* mark on repos you already have.
@@ -99,6 +105,16 @@ defaults write io.github.inselite.LocalAIManager mlxPort -int 8082
 
 Restart the manager after changing settings. Pick ports not used by unrelated services. The app only replaces servers it recognizes on its slot's port.
 
+## Model context window
+
+Choose **Library → model's ⋯ → Context Window**. The setting is saved per model, with presets from 4K to 256K and **Custom…** for a positive whole token count (`32K` and `2M` work). **Engine default** clears the override. Changing it does not restart a loaded model; it applies on the next panel-managed load.
+
+- **Ollama:** the load request sends `options.num_ctx`. Requests from other clients can choose their own context; this does not rewrite the model or set a daemon-wide default.
+- **Splash / Splish:** the panel's server gets `--max-context`. An explicit override uses the panel's own server slot rather than changing a saved LaunchAgent. **Saved servers** always retain their original arguments and limits.
+- **MLX:** shown as **MLX engine-managed**. Its server has no context-window launch setting; `max-tokens` limits reply length, not the context window. An MLX copy of a model ignores the override.
+
+The backend's native context and memory limits still apply. Splash's override can only lower its automatic limit. Larger windows can use more RAM; choosing a larger number cannot extend a model's supported context.
+
 ## MLX setup
 
 The app needs to know which Python environment has MLX. It looks in this order:
@@ -126,9 +142,12 @@ Splish is a full fork of Splash, so you need only one of them. The app supports 
   Both share the Hugging Face cache, so a model in both stores is downloaded once. The prepared
   weights in `~/Library/Caches/Splash/weights` are keyed by content, so both engines use the same
   copy as long as they prepare the same format. Splish adds small prepared copies of its draft models.
-- A model installed in only one of them always runs with that one. For anything else, pick the
-  engine in the Engines tab (*Run Splash models with Splash / Splish*), shown when both are installed.
-- LaunchAgents and processes running `splish serve` show up like Splash servers.
+- The panel's own slot uses the only engine that has a model installed, or the engine selected in
+  the Engines tab (*Run Splash models with Splash / Splish*) when both have it.
+- Saved LaunchAgents keep their own engine and arguments, and are startable under
+  **Load Model… → Saved servers**. Running `splish serve` instances appear alongside Splash,
+  identified by engine and port. Both engines can run at once on different ports; starting
+  another Splash/Splish configuration on the same port replaces the recognized server there.
 
 The app looks for the checkout in `~/splish`, `~/src/splish`, `~/Developer/splish`, `~/code/splish`,
 `~/projects/splish`, `~/git/splish` and `~/GitHub/splish`, or wherever you point it:
@@ -148,15 +167,16 @@ defaults write io.github.inselite.LocalAIManager splishDir ~/path/to/splish
 
 - Model files in the Hugging Face cache are never removed with an engine. Removing Splash or Splish unlinks the models in its own store and deletes the prepared weights that only it used.
 - LaunchAgents that ran the removed engine are switched to the other one (Splash ↔ Splish) when it is installed. If it isn't, the confirmation warns that they will stop working.
-- Nothing runs while that engine is serving a model or another engine job is running. The row says what's in the way.
+- Independent engines can install or update concurrently, with separate progress, errors and logs. A second job for the same engine is blocked. Homebrew jobs share a lock; Splash/Splish removal also excludes work on the other engine because they share prepared weights and background-server configuration.
+- Splash/Splish and MLX must stop serving before an update or removal; the row says what's in the way. Ollama updates quit and restart Ollama, unloading its models.
 - Engines installed some other way (for example a custom wrapper) are shown, but not updated or removed.
-- The output of the last job is in `/tmp/local-ai-manager-engine.log` (*Show Last Install Log* in the row's ⋯ menu).
+- Each engine's last job output is in `/tmp/local-ai-manager-engine-{ollama,splash,splish,mlx}.log` (*Show Last Install Log* in the row's ⋯ menu). Dismissing one failed job leaves the others running.
 
 Splash 1.3 no longer loads Splash-format "packages"; GGUF models work as before. After updating one of Splash or Splish, the two may prepare different weight formats, so switching engines can prepare the weights again.
 
 ### Your own MLX servers
 
-Servers you want listed (and startable) go in `~/Library/Application Support/Local AI Manager/mlx_servers.json`:
+Servers you want startable under **Load Model… → Saved servers** go in `~/Library/Application Support/Local AI Manager/mlx_servers.json`. Their rows appear only while they are running:
 
 ```json
 [
@@ -177,13 +197,19 @@ The app adds its own entry (`"panel": true`, default port 8081) when you load an
 
 | What | Where |
 |---|---|
-| Favorites, usage stats, history, MLX servers | `~/Library/Application Support/Local AI Manager/` |
+| Favorites, usage stats, context overrides, history, MLX servers | `~/Library/Application Support/Local AI Manager/` |
 | Settings (tab, *Last 90 days*, `mlxBinDir`, `splishDir`, `splashEngine`, custom endpoints) | `defaults read io.github.inselite.LocalAIManager` |
 | App log | `/tmp/local-ai-manager.log` |
-| Engine install and update output | `/tmp/local-ai-manager-engine.log` |
+| Engine install and update output, per engine | `/tmp/local-ai-manager-engine-{ollama,splash,splish,mlx}.log` |
 | Splash model started from the app | LaunchAgent `io.github.inselite.LocalAIManager.splash`, log `/tmp/local-ai-manager-splash.log` |
 
-The app has no telemetry. It only talks to your local backends, to `huggingface.co` (search and downloads), and, for engine updates, to the GitHub and PyPI APIs and the release downloads. If you're logged in with `hf auth login`, your token is read from `~/.cache/huggingface/token` so gated repos work, and it is sent only to huggingface.co.
+The app has no telemetry: no analytics, no server of its own, no usage data sent anywhere. It only talks to:
+
+- **your local backends** — Ollama, Splash, Splish and MLX on `127.0.0.1` (or a custom `ollamaHost`);
+- **`huggingface.co`** — Library search and model downloads. Downloads can be served from Hugging Face's own CDNs (`cdn-lfs*.huggingface.co`, Xet hosts under `*.xethub.hf.co`);
+- **engine updates and installs** — the GitHub API and release downloads (`api.github.com`, `github.com`; release assets redirect to `objects.githubusercontent.com`), `pypi.org` and its download host `files.pythonhosted.org`, and Splish's git remote.
+
+If you're logged in with `hf auth login`, your token is read from `~/.cache/huggingface/token` so gated repos work, and it is sent only to `huggingface.co`.
 
 ## Deleting models: what gets removed
 
