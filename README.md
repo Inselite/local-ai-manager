@@ -15,7 +15,7 @@ A macOS menu-bar app for the local LLMs on your Mac. It shows what is loaded and
 **Running**
 - Total RAM used by local models, with a memory-pressure graph and the RAM, swap and compressed breakdown.
 - One row per running or starting server instance, with its engine, port, size and Stop action; loaded Ollama models have Eject. Separate active instances of the same model remain visible.
-- Stopped MLX and Splash/Splish configurations live under **Load Model… → Saved servers**, not as duplicate model rows. Starting a saved server preserves its original launch settings; Splash/Splish alternatives on an occupied port offer **Switch to**.
+- Each backend's **+** in the section header opens its load menu: models to load and saved servers to start. Stopped MLX and Splash/Splish configurations live under **+ → Saved servers**, not as duplicate model rows. Starting a saved server preserves its original launch settings; Splash/Splish alternatives on an occupied port offer **Switch to**.
 - Long model names slide on hover to reveal the rest; tooltips keep the full name and details.
 - **Flush** to free model memory in one click. It unloads every loaded Ollama model and stops the servers this panel started; if a server it didn't start is running (a hand-run `splash serve`, or a LaunchAgent), it asks first and names it before stopping anything.
 - **Live activity on each loaded model.** While a prompt is being read, Ollama rows show a progress bar with the token count, prefill rate and an estimated time left, and MLX rows show their prompt-processing percentage; Splash rows show *Reading prompt* / *Generating* with its average rates. After a turn finishes the row keeps a short summary — prompt size, how much the prefix cache reused, prefill time and output speed — so a request that re-read a whole long conversation is obvious. Tooltips add the context window, truncation, thermal state and cache details.
@@ -145,7 +145,7 @@ Splish is a full fork of Splash, so you need only one of them. The app supports 
 - The panel's own slot uses the only engine that has a model installed, or the engine selected in
   the Engines tab (*Run Splash models with Splash / Splish*) when both have it.
 - Saved LaunchAgents keep their own engine and arguments, and are startable under
-  **Load Model… → Saved servers**. Running `splish serve` instances appear alongside Splash,
+  **+ → Saved servers** in the Running tab's Splash header. Running `splish serve` instances appear alongside Splash,
   identified by engine and port. Both engines can run at once on different ports; starting
   another Splash/Splish configuration on the same port replaces the recognized server there.
 
@@ -176,7 +176,7 @@ Splash 1.3 no longer loads Splash-format "packages"; GGUF models work as before.
 
 ### Your own MLX servers
 
-Servers you want startable under **Load Model… → Saved servers** go in `~/Library/Application Support/Local AI Manager/mlx_servers.json`. Their rows appear only while they are running:
+Servers you want startable under **+ → Saved servers** (Running tab, MLX header) go in `~/Library/Application Support/Local AI Manager/mlx_servers.json`. Their rows appear only while they are running:
 
 ```json
 [

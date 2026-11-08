@@ -1425,30 +1425,49 @@ final class PressureGraphView: NSView {
         }
     }
 
-    /// `splash serve` runs install/launcher.py (download/hash), which then becomes
-    /// server/server.py; the engine is a child of server.py. A Splish checkout runs the same
-    /// two scripts from its own folder.
+    /// `splash serve` runs install/launcher.py (download/hash), which then execs the server;
+    /// Splash 1.5 execs into `python -P -m server.server`, which drops the script path, so the
+    /// install root comes from `--binary` or the interpreter. Splish runs server/server.py.
+    /// The engine is a child of the server in every form.
     private static func findSplashProcesses() -> [SplashProc] {
-        let out = shell("ps -axo pid=,ppid=,command= | grep -E '/(server/server\\.py|install/launcher\\.py serve)' | grep -v grep")
+        let out = shell("ps -axo pid=,ppid=,command= | grep -E '(server/server\\.py|install/launcher\\.py serve|-m server\\.server( |$))' | grep -v grep")
         var procs: [SplashProc] = []
         for line in out.split(separator: "\n") {
             let parts = line.trimmingCharacters(in: .whitespaces).split(separator: " ", maxSplits: 2,
                                                                        omittingEmptySubsequences: true)
             guard parts.count == 3, let pid = Int(parts[0]), let ppid = Int(parts[1]) else { continue }
             let cmd = String(parts[2])
+            let tokens = cmd.split(separator: " ").map(String.init)
             func capture(_ pattern: String) -> String? {
                 guard let r = cmd.range(of: pattern, options: .regularExpression) else { return nil }
                 return cmd[r].split(whereSeparator: { $0 == " " || $0 == "=" }).last.map(String.init)
             }
             // the checkout the scripts run from; only Splash-shaped folders count
-            guard let script = cmd.split(separator: " ").first(where: {
+            var likelyRoot: String?
+            if let binary = capture("--binary[ =][^ ]+") {
+                let parent = (binary as NSString).deletingLastPathComponent
+                if ["engine", "build"].contains((parent as NSString).lastPathComponent) {
+                    likelyRoot = (parent as NSString).deletingLastPathComponent
+                }
+            }
+            if likelyRoot == nil, let script = tokens.first(where: {
                 $0.hasSuffix("/server/server.py") || $0.hasSuffix("/install/launcher.py")
-            }) else { continue }
-            let root = ((String(script) as NSString).deletingLastPathComponent as NSString).deletingLastPathComponent
-            guard FileManager.default.fileExists(atPath: "\(root)/install/launcher.py") else { continue }
+            }) {
+                likelyRoot = ((script as NSString).deletingLastPathComponent as NSString).deletingLastPathComponent
+            }
+            if likelyRoot == nil, let exe = tokens.first,
+               ["python", "python3"].contains((exe as NSString).lastPathComponent) {
+                let comps = (exe as NSString).pathComponents
+                if comps.count > 3, comps[comps.count - 2] == "bin" {
+                    likelyRoot = NSString.path(withComponents: Array(comps.dropLast(3)))
+                }
+            }
+            guard let root = likelyRoot,
+                  FileManager.default.fileExists(atPath: "\(root)/install/launcher.py") else { continue }
             let splish = FileManager.default.isExecutableFile(atPath: "\(root)/splish")
             procs.append((pid, ppid, capture("--port[ =][0-9]+").flatMap(Int.init) ?? 8000,
-                          capture("--model[ =][^ ]+"), cmd.contains("server/server.py"),
+                          capture("--model[ =][^ ]+"),
+                          cmd.contains("server/server.py") || cmd.contains("-m server.server"),
                           splish ? "Splish" : "Splash", root))
         }
         // a launcher that forked its server would show up twice — keep the server
@@ -1872,20 +1891,72 @@ final class PressureGraphView: NSView {
         }
     }
 
-    /// SIGTERM every Splash server on `port` (except `id`), wait up to 60 s for them to exit, then continue.
+    /// SIGTERM every Splash server on `port` (except `id`), wait until the socket is free,
+    /// then continue. A server the scan hasn't listed yet still holds the port, so the
+    /// listener itself is checked; a foreign listener is reported instead of waiting.
     private func freeSplashPort(_ port: Int, except id: String?, then next: @escaping () -> Void) {
         let pids = model.splashServers
             .filter { $0.running && $0.port == port && $0.id != id }
             .compactMap(\.pid)
-        guard !pids.isEmpty else { next(); return }
         pids.forEach { kill(pid_t($0), SIGTERM) }
         DispatchQueue.global(qos: .utility).async {
+            func report(_ reason: String) {
+                DispatchQueue.main.async {
+                    if var job = self.model.hfJob, job.target == .splash, !job.done {
+                        job.failed = true
+                        job.status = reason
+                    } else {
+                        let alert = NSAlert()
+                        alert.messageText = "Port :\(port) is in use"
+                        alert.informativeText = reason
+                        alert.runModal()
+                    }
+                    self.pushUpdate()
+                }
+            }
+            var signalled = Set(pids)
             let deadline = Date().addingTimeInterval(60)
-            while Date() < deadline, pids.contains(where: { kill(pid_t($0), 0) == 0 }) {
+            while Date() < deadline {
+                let listeners = AppDelegate.listeningPids(port: port)
+                if listeners.isEmpty {
+                    DispatchQueue.main.async(execute: next)
+                    return
+                }
+                var blocked: String?
+                for pid in listeners where !signalled.contains(pid) {
+                    let cmd = AppDelegate.commandLine(pid: pid)
+                    guard AppDelegate.isSplashCommand(cmd) else {
+                        blocked = "pid \(pid) — \(cmd)"
+                        break
+                    }
+                    signalled.insert(pid)
+                    kill(pid_t(pid), SIGTERM)
+                }
+                if let blocked {
+                    report("\(blocked) is listening on :\(port). Stop it, then try again.")
+                    return
+                }
                 usleep(250_000)
             }
-            DispatchQueue.main.async(execute: next)
+            report(":\(port) is still busy after 60 s.")
         }
+    }
+
+    /// PIDs with a listening socket on `port`.
+    private static func listeningPids(port: Int) -> [Int] {
+        shell("/usr/sbin/lsof -nP -tiTCP:\(port) -sTCP:LISTEN")
+            .split(whereSeparator: \.isNewline)
+            .compactMap { Int($0) }
+    }
+
+    private static func commandLine(pid: Int) -> String {
+        shell("ps -o command= -p \(pid)").trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// Whether a listener is a Splash/Splish server (or its engine), so freeing a port may stop it.
+    private static func isSplashCommand(_ cmd: String) -> Bool {
+        cmd.contains("server/server.py") || cmd.contains("-m server.server")
+            || cmd.contains("install/launcher.py") || cmd.contains("engine/splash")
     }
 
     private func launchAgent(_ label: String) {
@@ -1919,10 +1990,12 @@ final class PressureGraphView: NSView {
         guard var job = model.hfJob, job.target == .splash, !job.done, !job.failed,
               let started = job.started else { return }
         let slot = model.splashServers.first { $0.label == AppDelegate.panelSplashLabel }
-        if let slot, slot.running, slot.ready {
+        if let slot, slot.running, slot.ready, slot.model.map({ AppDelegate.sameModel($0, job.model) }) ?? true {
             job.done = true
             job.fraction = 1
             job.status = "Ready on :\(slot.port)"
+        } else if let slot, slot.running, slot.ready, let served = slot.model {
+            job.status = "Serving \(served) on :\(slot.port) — not the requested model"
         } else if let slot, slot.running {
             job.status = slot.lastLog ?? "Starting Splash…"
         } else if Date().timeIntervalSince(started) > 8 {
@@ -1930,6 +2003,12 @@ final class PressureGraphView: NSView {
             job.status = slot?.lastLog ?? "Splash exited — see \(AppDelegate.panelSplashLog)"
         }
         model.hfJob = job
+    }
+
+    /// Splash reports the id it serves; a case-only difference is the same model.
+    static func sameModel(_ a: String, _ b: String) -> Bool {
+        a.trimmingCharacters(in: .whitespaces)
+            .compare(b.trimmingCharacters(in: .whitespaces), options: .caseInsensitive) == .orderedSame
     }
 
     // MARK: Hugging Face
@@ -4797,10 +4876,17 @@ private struct LoadChoice {
     let run: () -> Void
 }
 
+/// Everything a backend's "+" menu offers: models to load and saved servers to start.
+private struct LoadMenu {
+    var models: [LoadChoice] = []
+    var servers: [LoadChoice] = []
+    var tooltip = ""
+    var isEmpty: Bool { models.isEmpty && servers.isEmpty }
+}
+
 private struct RowSpec {
     enum Kind {
         case model(ModelRow)
-        case load(models: [LoadChoice], servers: [LoadChoice], tooltip: String)
     }
     let key: String
     let kind: Kind
@@ -4814,16 +4900,6 @@ private struct RowSpec {
             // the meter's value and caption are not, so they update in place.
             let act = r.activity.map { $0.fraction == nil ? "ind" : "det" } ?? "-"
             return "\(key)|\(r.name)|\(r.port ?? 0)|\(r.pulse ? 1 : 0)|\(r.action?.title ?? "-")|\(r.action?.enabled == true ? 1 : 0)|\(act)"
-        case let .load(models, servers, tooltip):
-            var signature = "\(key)|\(tooltip)"
-            for choice in models {
-                signature += "|\(choice.id)|\(choice.title)|\(choice.tooltip)|\(choice.favorite)"
-            }
-            signature += "|saved"
-            for choice in servers {
-                signature += "|\(choice.id)|\(choice.title)|\(choice.tooltip)"
-            }
-            return signature
         }
     }
 }
@@ -5173,7 +5249,7 @@ private final class ModelRowView: HoverRowView {
 
 final class PanelContentView: NSView, NSSearchFieldDelegate, NSMenuDelegate {
     /// Popover width. Wide enough that most model names fit without scrolling.
-    static let preferredWidth: CGFloat = 460
+    static let preferredWidth: CGFloat = 500
     private let model: PanelModel
     private weak var appDelegate: AppDelegate?
 
@@ -5194,6 +5270,13 @@ final class PanelContentView: NSView, NSSearchFieldDelegate, NSMenuDelegate {
     private var flushSig = ""
     private var mlxMetaLabel: NSTextField!
     private var splashMetaLabel: NSTextField!
+    /// The "+" in each backend header opens that backend's load/start menu.
+    private var ollamaLoadButton: ClosureButton!
+    private var mlxLoadButton: ClosureButton!
+    private var splashLoadButton: ClosureButton!
+    private var ollamaLoad = LoadMenu()
+    private var mlxLoad = LoadMenu()
+    private var splashLoad = LoadMenu()
     private var ollamaRows: NSStackView!
     private var mlxRows: NSStackView!
     private var splashRows: NSStackView!
@@ -5335,6 +5418,59 @@ final class PanelContentView: NSView, NSSearchFieldDelegate, NSMenuDelegate {
         h.addView(meta, in: .trailing)
         if let accessory { h.addView(accessory, in: .trailing) }
         return (h, meta)
+    }
+
+    /// A compact "+" in a section header: opens that backend's load/start menu.
+    private func makeLoadButton() -> ClosureButton {
+        let b = ClosureButton(title: "+")
+        b.bezelStyle = .recessed
+        b.controlSize = .small
+        b.font = uiFont(12, .semibold)
+        b.contentTintColor = .secondaryLabelColor
+        b.translatesAutoresizingMaskIntoConstraints = false
+        b.widthAnchor.constraint(equalToConstant: 24).isActive = true
+        b.isHidden = true
+        b.onAction = { [weak self, weak b] in
+            guard let self, let b else { return }
+            self.showLoadMenu(for: b)
+        }
+        return b
+    }
+
+    private func showLoadMenu(for button: NSButton) {
+        let set = button === ollamaLoadButton ? ollamaLoad
+            : button === mlxLoadButton ? mlxLoad
+            : splashLoad
+        let menu = NSMenu()
+        menu.autoenablesItems = false
+        // Favorites first, without changing the order within either group.
+        for favorite in [true, false] {
+            for choice in set.models where choice.favorite == favorite {
+                let item = menuItem((favorite ? "★ " : "") + choice.title, choice.run)
+                item.toolTip = choice.tooltip
+                menu.addItem(item)
+            }
+        }
+        if !set.servers.isEmpty {
+            if !set.models.isEmpty { menu.addItem(.separator()) }
+            let submenu = NSMenu()
+            submenu.autoenablesItems = false
+            for choice in set.servers {
+                let item = menuItem(choice.title, choice.run)
+                item.toolTip = choice.tooltip
+                submenu.addItem(item)
+            }
+            let saved = NSMenuItem(title: "Saved servers", action: nil, keyEquivalent: "")
+            saved.submenu = submenu
+            menu.addItem(saved)
+        }
+        guard !menu.items.isEmpty else { return }
+        menu.popUp(positioning: nil, at: NSPoint(x: 0, y: button.bounds.height + 2), in: button)
+    }
+
+    private func applyLoadMenu(_ set: LoadMenu, to button: ClosureButton) {
+        button.isHidden = set.isEmpty
+        button.toolTip = set.tooltip
     }
 
     private func makeLegendChip(swatch: LegendSwatchView, text: String) -> NSView {
@@ -5576,18 +5712,19 @@ final class PanelContentView: NSView, NSSearchFieldDelegate, NSMenuDelegate {
         addFull(recentRows, to: recentSection, after: 0)
 
         // backend sections
-        for (title, accessory) in [("OLLAMA", nil as NSView?), ("MLX SERVERS", nil), ("SPLASH", nil)] {
+        for title in ["OLLAMA", "MLX SERVERS", "SPLASH"] {
             let line = hairline()
             addFull(line, to: run, after: 10)
-            let (header, meta) = makeSectionHeader(title, accessory: accessory)
+            let plus = makeLoadButton()
+            let (header, meta) = makeSectionHeader(title, accessory: plus)
             addFull(header, to: run, after: 6)
             let rows = makeRowStack()
             addFull(rows, to: run, after: 10)
             sectionViews[title] = [line, header, rows]
             switch title {
-            case "OLLAMA": ollamaMetaLabel = meta; ollamaRows = rows
-            case "MLX SERVERS": mlxMetaLabel = meta; mlxRows = rows
-            default: splashMetaLabel = meta; splashRows = rows
+            case "OLLAMA": ollamaMetaLabel = meta; ollamaRows = rows; ollamaLoadButton = plus
+            case "MLX SERVERS": mlxMetaLabel = meta; mlxRows = rows; mlxLoadButton = plus
+            default: splashMetaLabel = meta; splashRows = rows; splashLoadButton = plus
             }
         }
 
@@ -6093,8 +6230,14 @@ final class PanelContentView: NSView, NSSearchFieldDelegate, NSMenuDelegate {
         // updates (eject countdown, live memory) rewrite labels in place.
         let recentSpecs = buildRecentSpecs()
         recentSection.isHidden = recentSpecs.isEmpty
+        ollamaLoad = ollamaLoadChoices()
+        mlxLoad = mlxLoadChoices()
+        splashLoad = splashLoadChoices()
+        applyLoadMenu(ollamaLoad, to: ollamaLoadButton)
+        applyLoadMenu(mlxLoad, to: mlxLoadButton)
+        applyLoadMenu(splashLoad, to: splashLoadButton)
         let ollamaSpecs = buildOllamaSpecs()
-        let mlxSpecs = buildMlxSpecs()
+        let mlxSpecs = buildMlxServerSpecs()
         let splashSpecs = buildSplashSpecs()
         // Ollama always shows (its placeholder says how to start it); MLX and Splash only when present.
         let showMlx = !model.mlxServers.isEmpty || !model.mlxCached.isEmpty || appDelegate?.hasMlxEnv == true
@@ -7318,52 +7461,48 @@ final class PanelContentView: NSView, NSSearchFieldDelegate, NSMenuDelegate {
                                   run: { [weak self] in self?.appDelegate?.unloadModel(m.name) }),
                 info: info, activity: ollamaRowActivity(act)))))
         }
-        let loadedNames = Set(model.loaded.map { $0.name })
-        let loadable = model.installed.filter { !loadedNames.contains($0) }.sorted()
-        if !loadable.isEmpty, let app = appDelegate {
-            let choices = loadable.map { name in
-                LoadChoice(id: name, title: shortModelName(name), tooltip: name,
-                           favorite: app.isFavorite(.ollama, name),
-                           run: { [weak self] in self?.appDelegate?.loadModel(name) })
-            }
-            specs.append(RowSpec(key: "ollama-load", kind: .load(
-                models: choices, servers: [], tooltip: "Load into memory for 30 minutes")))
-        }
         return specs
     }
 
-    private func buildMlxSpecs() -> [RowSpec] {
-        var specs = buildMlxServerSpecs()
+    private func ollamaLoadChoices() -> LoadMenu {
+        guard model.ollamaUp, let app = appDelegate else { return LoadMenu() }
+        let loadedNames = Set(model.loaded.map { $0.name })
+        let loadable = model.installed.filter { !loadedNames.contains($0) }.sorted()
+        let choices = loadable.map { name in
+            LoadChoice(id: name, title: shortModelName(name), tooltip: name,
+                       favorite: app.isFavorite(.ollama, name),
+                       run: { [weak self] in self?.appDelegate?.loadModel(name) })
+        }
+        return LoadMenu(models: choices, servers: [],
+                        tooltip: "Load a model into memory for 30 minutes")
+    }
+
+    private func mlxLoadChoices() -> LoadMenu {
+        guard let app = appDelegate else { return LoadMenu() }
         let served = Set(model.mlxServers.filter(\.running).compactMap(\.modelPath))
         let cached = model.mlxCached.filter { !served.contains($0.path) }
-        if let app = appDelegate {
-            let choices = cached.map { m in
-                LoadChoice(id: m.path, title: shortModelName(m.repo), tooltip: m.repo,
-                           favorite: app.isFavorite(.mlx, m.path),
-                           run: { [weak self] in
-                    self?.appDelegate?.serveInMlx(path: m.path, repo: m.repo, server: m.server)
-                })
-            }
-            let saved = model.mlxServers.filter { $0.configured && !$0.running }.map { srv in
-                LoadChoice(id: "\(srv.name)|\(srv.port)|\(srv.binary)|\(srv.args.joined(separator: "\u{0}"))",
-                           title: "Start \(srv.name) · :\(srv.port)",
-                           tooltip: ([srv.binary] + srv.args).joined(separator: " "),
-                           run: { [weak self] in self?.appDelegate?.startMlx(srv) })
-            }
-            if !choices.isEmpty || !saved.isEmpty {
-                specs.append(RowSpec(key: "mlx-load", kind: .load(
-                    models: choices, servers: saved,
-                    tooltip: "Load a downloaded model or start a saved server with its original settings")))
-            }
+        let choices = cached.map { m in
+            LoadChoice(id: m.path, title: shortModelName(m.repo), tooltip: m.repo,
+                       favorite: app.isFavorite(.mlx, m.path),
+                       run: { [weak self] in
+                self?.appDelegate?.serveInMlx(path: m.path, repo: m.repo, server: m.server)
+            })
         }
-        return specs
+        let saved = model.mlxServers.filter { $0.configured && !$0.running }.map { srv in
+            LoadChoice(id: "\(srv.name)|\(srv.port)|\(srv.binary)|\(srv.args.joined(separator: "\u{0}"))",
+                       title: "Start \(srv.name) · :\(srv.port)",
+                       tooltip: ([srv.binary] + srv.args).joined(separator: " "),
+                       run: { [weak self] in self?.appDelegate?.startMlx(srv) })
+        }
+        return LoadMenu(models: choices, servers: saved,
+                        tooltip: "Load a downloaded model or start a saved server with its original settings")
     }
 
     private func buildMlxServerSpecs() -> [RowSpec] {
         let running = model.mlxServers.filter(\.running)
         if running.isEmpty {
             return [placeholder("mlx-empty", "No MLX servers running",
-                                hint: "Load a downloaded model or start a saved server from the menu below.")]
+                                hint: "Load a downloaded model or start a saved server with +.")]
         }
         return running.map { srv in
             var info = "\(srv.name)\nport \(srv.port)" + (srv.pid.map { "\npid \($0)" } ?? "")
@@ -7384,7 +7523,7 @@ final class PanelContentView: NSView, NSSearchFieldDelegate, NSMenuDelegate {
         let running = model.splashServers.filter(\.running)
         if running.isEmpty {
             specs.append(placeholder("splash-empty", "No Splash / Splish servers running",
-                                     hint: "Load a model or start a saved server from the menu below."))
+                                     hint: "Load a model or start a saved server with +."))
         }
         for srv in running {
             var info = [srv.displayName, "port \(srv.port)"]
@@ -7419,32 +7558,32 @@ final class PanelContentView: NSView, NSSearchFieldDelegate, NSMenuDelegate {
                                   run: { [weak self] in self?.appDelegate?.stopSplash(srv) }),
                 info: info.joined(separator: "\n"), activity: splashRowActivity(srv)))))
         }
+        return specs
+    }
+
+    private func splashLoadChoices() -> LoadMenu {
+        guard let app = appDelegate else { return LoadMenu() }
+        let running = model.splashServers.filter(\.running)
         let serving = Set(running.compactMap { $0.model ?? $0.agentModel })
         let loadable = model.splashInstalled.filter { !serving.contains($0) }
-        if let app = appDelegate {
-            let choices = loadable.map { name in
-                LoadChoice(id: name, title: shortModelName(name), tooltip: name,
-                           favorite: app.isFavorite(.splash, name),
-                           run: { [weak self] in self?.appDelegate?.loadSplashModel(name) })
-            }
-            let saved = model.splashServers.filter { $0.configured && !$0.running }.map { srv in
-                let blocker = running.first { $0.port == srv.port }
-                let verb = blocker == nil ? "Start" : "Switch to"
-                let label = srv.label == AppDelegate.panelSplashLabel ? "Panel" : srv.label!
-                var tooltip = "\(srv.agentModel ?? srv.engine)\nLaunchAgent \(srv.label!) — original launch settings"
-                if let blocker { tooltip += "\nStops \(blocker.shortName) on :\(srv.port)" }
-                return LoadChoice(id: srv.id,
-                                  title: "\(verb) \(srv.engine) · :\(srv.port) — \(label)",
-                                  tooltip: tooltip,
-                                  run: { [weak self] in self?.appDelegate?.startSplash(srv) })
-            }
-            if !choices.isEmpty || !saved.isEmpty {
-                specs.append(RowSpec(key: "splash-load", kind: .load(
-                    models: choices, servers: saved,
-                    tooltip: "Load a model or start a saved Splash / Splish server with its original settings")))
-            }
+        let choices = loadable.map { name in
+            LoadChoice(id: name, title: shortModelName(name), tooltip: name,
+                       favorite: app.isFavorite(.splash, name),
+                       run: { [weak self] in self?.appDelegate?.loadSplashModel(name) })
         }
-        return specs
+        let saved = model.splashServers.filter { $0.configured && !$0.running }.map { srv in
+            let blocker = running.first { $0.port == srv.port }
+            let verb = blocker == nil ? "Start" : "Switch to"
+            let label = srv.label == AppDelegate.panelSplashLabel ? "Panel" : srv.label!
+            var tooltip = "\(srv.agentModel ?? srv.engine)\nLaunchAgent \(srv.label!) — original launch settings"
+            if let blocker { tooltip += "\nStops \(blocker.shortName) on :\(srv.port)" }
+            return LoadChoice(id: srv.id,
+                              title: "\(verb) \(srv.engine) · :\(srv.port) — \(label)",
+                              tooltip: tooltip,
+                              run: { [weak self] in self?.appDelegate?.startSplash(srv) })
+        }
+        return LoadMenu(models: choices, servers: saved,
+                        tooltip: "Load a model or start a saved Splash / Splish server with its original settings")
     }
 
     // MARK: rows
@@ -7457,8 +7596,6 @@ final class PanelContentView: NSView, NSSearchFieldDelegate, NSMenuDelegate {
             switch spec.kind {
             case let .model(r):
                 view = ModelRowView(r)
-            case let .load(models, servers, tooltip):
-                view = makeLoadRow(models, servers: servers, tooltip: tooltip)
             }
             view.wantsLayer = true
             if !reduceMotion, let layer = view.layer {
@@ -7477,40 +7614,6 @@ final class PanelContentView: NSView, NSSearchFieldDelegate, NSMenuDelegate {
         }
     }
 
-    /// A pull-down whose fixed title is the action, so it never reads as a current selection.
-    private func makeLoadRow(_ models: [LoadChoice], servers: [LoadChoice], tooltip: String) -> NSView {
-        let wrap = hstack()
-        wrap.alignment = .centerY
-        wrap.edgeInsets = NSEdgeInsets(top: 2, left: 10, bottom: 2, right: 10)
-        let popup = NSPopUpButton(frame: .zero, pullsDown: true)
-        popup.controlSize = .small
-        popup.font = uiFont(11, .medium)
-        popup.addItem(withTitle: "Load Model…")
-        // Favorites first, without changing the order within either group.
-        for favorite in [true, false] {
-            for choice in models where choice.favorite == favorite {
-                let item = menuItem((favorite ? "★ " : "") + choice.title, choice.run)
-                item.toolTip = choice.tooltip
-                popup.menu?.addItem(item)
-            }
-        }
-        if !servers.isEmpty {
-            if !models.isEmpty { popup.menu?.addItem(.separator()) }
-            let submenu = NSMenu()
-            submenu.autoenablesItems = false
-            for choice in servers {
-                let item = menuItem(choice.title, choice.run)
-                item.toolTip = choice.tooltip
-                submenu.addItem(item)
-            }
-            let saved = NSMenuItem(title: "Saved servers", action: nil, keyEquivalent: "")
-            saved.submenu = submenu
-            popup.menu?.addItem(saved)
-        }
-        popup.toolTip = tooltip
-        wrap.addView(popup, in: .trailing)
-        return wrap
-    }
 }
 
 let app = NSApplication.shared
