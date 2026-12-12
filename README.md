@@ -12,6 +12,8 @@ A macOS menu-bar app for the local LLMs on your Mac. It shows what is loaded and
 
 ## What it does
 
+Use **⌘1**, **⌘2** and **⌘3** to switch tabs, **⌘F** to find a model and **⌘R** to refresh. Escape cancels an open confirmation before dismissing the panel.
+
 **Running**
 - Total RAM used by local models, with a memory-pressure graph and the RAM, swap and compressed breakdown.
 - One row per running or starting server instance, with its engine, port, size and Stop action; loaded Ollama models have Eject. Separate active instances of the same model remain visible.
@@ -19,17 +21,17 @@ A macOS menu-bar app for the local LLMs on your Mac. It shows what is loaded and
 - Long model names slide on hover to reveal the rest; tooltips keep the full name and details.
 - **Flush** to free model memory in one click. It unloads every loaded Ollama model and stops the servers this panel started; if a server it didn't start is running (a hand-run `splash serve`, or a LaunchAgent), it asks first and names it before stopping anything.
 - **Live activity on each loaded model.** While a prompt is being read, Ollama rows show a progress bar with the token count, prefill rate and an estimated time left, and MLX rows show their prompt-processing percentage; Splash rows show *Reading prompt* / *Generating* with its average rates. After a turn finishes the row keeps a short summary — prompt size, how much the prefix cache reused, prefill time and output speed — so a request that re-read a whole long conversation is obvious. Tooltips add the context window, truncation, thermal state and cache details.
-- A *Recent* strip of favorites and recently used models, for one-click loading. Models already running or starting are excluded.
+- **Quick Load** shows favorites and recently used models for one-click loading. Models already running or starting are excluded.
 
 **Library**
 - Every model on disk in one list, merged across Ollama, the Hugging Face cache (MLX) and Splash installs. A model stored by several backends appears once.
 - Favorites (★), search, and an *Unused* filter.
-- Long names in both the local list and Hugging Face results slide on hover, keeping the full name and repository ID readable without moving the row's controls.
+- Library rows keep quantization and engine names visible beneath the model. Use **Load** for the preferred available copy, or choose an engine from **⋯**.
 - **Context Window** in a model's ⋯ menu: engine default, presets, or a custom token count for the next panel-managed Ollama, Splash or Splish load. See [Model context window](#model-context-window).
-- **Safe delete.** It shows exactly how much space a delete frees and asks for confirmation inline. It refuses to delete a model that is loaded, being served, or used by a LaunchAgent or a configured server.
+- **Safe delete.** Check the model, destination and estimated space reclaimed before confirming. The app blocks deletion of models it finds loaded, served or pinned by a configured server.
 - Disk total that counts APFS clones once, and a warning when the same weights are stored twice.
-- **One search for your models and Hugging Face's.** Typing filters what's on disk; after a short pause (or Return) the same search runs on Hugging Face for GGUF and MLX text models, listed below your own with an *on disk* mark on repos you already have.
-- Click a result to pick a quantization and see whether it fits in your RAM. GGUF models go to Ollama (`hf.co/…` pulls) or to Splash; MLX models are downloaded into the Hugging Face cache and served with `mlx_lm` / `mlx_vlm`. Progress shows at the top of the tab and in its title.
+- **Search on this Mac or include Hugging Face.** Turn off **Hugging Face** to keep searches local. When enabled, the All filter searches Hugging Face after a pause or on Return. Favorites and Unused always search locally.
+- Expand a result to pick a quantization. The memory estimate compares weight size and currently loaded models against 75% of RAM; context and runtime overhead are additional. GGUF models go to Ollama (`hf.co/…` pulls) or Splash. MLX models download into the Hugging Face cache and run with `mlx_lm` / `mlx_vlm`.
 
 **Engines**
 - Ollama, Splash, Splish and MLX with their installed version, size and location, and whether a newer release is out. The tab shows *Engines · ↑N* when updates are waiting. It checks GitHub, PyPI and Splish's git remote twice a day, or on demand.
@@ -54,7 +56,7 @@ A history of loads, unloads, downloads, deletes and engine changes is kept local
 
 ### Option 1: download the release zip
 
-Download `Local-AI-Manager-0.9.0.zip` from the [GitHub release](https://github.com/Inselite/local-ai-manager/releases/tag/v0.9.0), unzip it, and drag **Local AI Manager.app** into `/Applications`. Open it and look for the memory-chip icon in the menu bar.
+Download [Local-AI-Manager-0.10.0.zip](https://github.com/Inselite/local-ai-manager/releases/download/v0.10.0/Local-AI-Manager-0.10.0.zip), unzip it, and drag **Local AI Manager.app** into `/Applications`. Open it and look for the memory-chip icon in the menu bar.
 
 The app is **ad-hoc signed and not notarized**, so macOS will block the first launch. After trying to open it, go to **System Settings → Privacy & Security → Open Anyway**, then confirm **Open** ([Apple’s instructions](https://support.apple.com/en-us/102445)). Alternatively, remove the downloaded app's quarantine flag in Terminal:
 
@@ -214,7 +216,7 @@ If you're logged in with `hf auth login`, your token is read from `~/.cache/hugg
 ## Deleting models: what gets removed
 
 - **Ollama:** through Ollama's own API (`DELETE /api/delete`). Ollama removes blobs that no other model uses.
-- **Hugging Face cache / MLX:** the repo's folder in `~/.cache/huggingface/hub`.
+- **Hugging Face cache / MLX:** selected model files and their snapshot links. Other files in the same repository are preserved.
 - **Splash / Splish:** the install's links and resolved folder, its metadata, and the prepared copy of the weights in `~/Library/Caches/Splash/weights`, which neither engine cleans up itself. Files shared with another install (such as a draft model) are kept.
 
 The confirm row lists what will be freed before anything happens.

@@ -219,7 +219,7 @@ struct MlxServerState {
     var activity: ModelActivity? = nil
     var panel = false                 // the panel's own slot, rewritten when a model is picked
     /// Snapshot path passed to --model (used to tell which cached models are already served).
-    var modelPath: String? { args.firstIndex(of: "--model").flatMap { $0 + 1 < args.count ? args[$0 + 1] : nil } }
+    var modelPath: String? { AppPaths.flag("--model", in: args) }
 }
 
 /// An MLX model already in the Hugging Face cache that one of the venv's servers can run.
@@ -283,6 +283,7 @@ struct HFRepoDetail {
 
 /// A pull into Ollama, a model switch in Splash, or an MLX download + serve, shown as a progress line.
 struct HFJob {
+    let id = UUID()
     enum Target: String { case ollama = "Ollama", splash = "Splash", mlx = "MLX" }
     let target: Target
     let model: String
@@ -336,6 +337,26 @@ final class PanelModel {
     var enginesScannedAt: Date?
     var engineChecking = false
     var engineJobs: [EngineKind: EngineJob] = [:]
+    var operationError: String?
+    var deleting = false
+    var pendingLoads = Set<String>()
+    var pendingSplashStart: String?
+    var activeJob: HFJob? { hfJob.flatMap { $0.failed || $0.done ? nil : $0 } }
+
+    func startBlocker(_ target: HFJob.Target) -> String? {
+        if deleting { return "Wait for the model deletion to finish." }
+        if activeJob != nil || pendingSplashStart != nil { return "Finish or cancel the current model operation first." }
+        let engines: [EngineKind]
+        switch target {
+        case .mlx: engines = [.mlx]
+        case .splash: engines = [.splash, .splish]
+        case .ollama: engines = [.ollama]
+        }
+        if let busy = engines.compactMap({ engineJobs[$0] }).first(where: { !$0.failed }) {
+            return "Wait for \(busy.kind.rawValue) maintenance to finish."
+        }
+        return nil
+    }
 
     var hfResults: [HFRepo] = []
     var hfDetail: HFRepoDetail?
@@ -497,9 +518,9 @@ final class PressureGraphView: NSView {
     func updateAnimation() {
         let onScreen = (window.map { $0.isVisible && $0.occlusionState.contains(.visible) } ?? false)
             && !isHiddenOrHasHiddenAncestor
-        if onScreen, fpsTimer == nil {
-            // Reduce Motion: redraw once per sample instead of scrolling continuously
-            let interval = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion ? Self.sampleInterval : 1.0 / 30.0
+        let interval = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion ? Self.sampleInterval : 1.0 / 30.0
+        if onScreen, fpsTimer?.timeInterval != interval {
+            fpsTimer?.invalidate()
             fpsTimer = Timer.scheduledTimer(withTimeInterval: interval, repeats: true) { [weak self] _ in
                 self?.needsDisplay = true
             }
@@ -512,7 +533,7 @@ final class PressureGraphView: NSView {
 
     /// Horizontal alpha mask: quick fade-in at the left edge (old data scrolling
     /// out) and a soft fade-out toward the right edge where new samples enter.
-    private static func edgeMask(width: Int) -> CGImage {
+    private static func edgeMask(width: Int) -> CGImage? {
         if let cached = maskCache[width] { return cached }
         var data = [UInt8](repeating: 255, count: width)
         let fadeIn = max(6, width / 48)
@@ -532,7 +553,7 @@ final class PressureGraphView: NSView {
         let ctx = CGContext(data: &data, width: width, height: 1, bitsPerComponent: 8,
                             bytesPerRow: width, space: nil,
                             bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.alphaOnly.rawValue))
-        let img = ctx!.makeImage()!
+        guard let img = ctx?.makeImage() else { return nil }
         maskCache[width] = img
         return img
     }
@@ -621,7 +642,9 @@ final class PressureGraphView: NSView {
         area.closeSubpath()
 
         ctx.saveGState()
-        ctx.clip(to: CGRect(x: 0, y: 0, width: w, height: h), mask: Self.edgeMask(width: 512))
+        if let mask = Self.edgeMask(width: 512) {
+            ctx.clip(to: CGRect(x: 0, y: 0, width: w, height: h), mask: mask)
+        }
 
         ctx.saveGState()
         ctx.addPath(area)
@@ -704,6 +727,24 @@ final class PressureGraphView: NSView {
     var engineScanCompletions: [() -> Void] = []
     private weak var debugContent: PanelContentView?   // the `--window` panel, updated like the popover
     let mlxConfigPath = "\(AppPaths.stateDir)/mlx_servers.json"
+    private var mlxFile: ServerFile { ServerFile(url: URL(fileURLWithPath: mlxConfigPath)) }
+    private var scanningMlx = false
+    private var mlxGeneration = 0
+    private var scanningSplash = false
+    private var ollamaGeneration = 0
+    private var splashGeneration = 0
+    private var hfSearchGeneration = 0
+
+    private func report(_ error: String) {
+        model.operationError = error
+        pushUpdate()
+    }
+
+    private func canStart(_ target: HFJob.Target) -> Bool {
+        if let reason = model.startBlocker(target) { report(reason); return false }
+        model.operationError = nil
+        return true
+    }
     let launchAgentsDir = AppPaths.expand("~/Library/LaunchAgents")
 
     // MARK: lifecycle
@@ -714,7 +755,8 @@ final class PressureGraphView: NSView {
            NSRunningApplication.runningApplications(withBundleIdentifier: id).count > 1 {
             exit(0)
         }
-        _ = mlxTypes   // read once on the main thread; background scans use the result
+        model.operationError = store.readError
+        loadMlxConfig()
         // Debug-only: `--dump-library` prints what the Library tab would list (read-only) and exits.
         if CommandLine.arguments.contains("--dump-library") {
             let types = mlxTypes
@@ -734,7 +776,6 @@ final class PressureGraphView: NSView {
         }
         // Debug-only: `--dump-engines` prints what the Engines tab would show, after an update check, and exits.
         if CommandLine.arguments.contains("--dump-engines") {
-            loadMlxConfig()
             var found = EngineScanner.scan(splishRoot: AppDelegate.splishRoot, mlxBinDir: mlxBinDir)
             let latest = EngineScanner.checkLatest(found)
             found = EngineScanner.scan(splishRoot: AppDelegate.splishRoot, mlxBinDir: mlxBinDir)
@@ -755,7 +796,6 @@ final class PressureGraphView: NSView {
             }
             exit(0)
         }
-        loadMlxConfig()
         loadSplashAgents()
         // The source installer owns login startup. Never add a second login mechanism.
         if !CommandLine.arguments.contains("--window"), AppPaths.hasAppLoginAgent,
@@ -787,7 +827,9 @@ final class PressureGraphView: NSView {
 
         // Esc is an additional way to dismiss the transient popover.
         escMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] ev in
-            if ev.keyCode == 53, let popover = self?.popover, popover.isShown {
+            if ev.keyCode == 53, let popover = self?.popover, popover.isShown,
+               ev.window === popover.contentViewController?.view.window {
+                if self?.contentView?.cancelCurrentAction() == true { return nil }
                 popover.performClose(nil)
                 return nil
             }
@@ -808,7 +850,11 @@ final class PressureGraphView: NSView {
         refreshTimer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] _ in
             guard let self else { return }
             self.refreshLight()
-            if self.tickCount % 2 == 1 { self.refreshOllama(); self.refreshMlx(); self.refreshSplash() }
+            let visible = self.popover.isShown || self.debugContent?.window?.isVisible == true
+            if visible || self.tickCount % 2 == 1 {
+                self.refreshOllama(); self.refreshMlx(); self.refreshSplash()
+            }
+            if visible { self.contentView?.refreshVisibleTab(); self.debugContent?.refreshVisibleTab() }
             // hourly: look for engine updates once the last check is half a day old
             if self.tickCount % 1800 == 1799, self.enginesStale(hours: 12) { self.checkEngineUpdates() }
             self.tickCount += 1
@@ -845,7 +891,7 @@ final class PressureGraphView: NSView {
         var data: Data?
     }
 
-    private func snapshotDebugWindow(to path: String) {
+    func snapshotDebugWindow(to path: String) {
         guard let win = NSApp.windows.first(where: { $0.title == "Local AI Manager" }) else { return }
         // `--hidpi`: draw the panel off-screen at 2x (README images on a 1x display). Liquid Glass
         // doesn't draw off-screen, so its contents go over a flat card of the glass's on-screen color.
@@ -938,6 +984,7 @@ final class PressureGraphView: NSView {
         if popover.isShown {
             popover.performClose(nil)
         } else {
+            contentView?.rebuild()
             popover.show(relativeTo: btn.bounds, of: btn, preferredEdge: .minY)
         }
     }
@@ -971,25 +1018,14 @@ final class PressureGraphView: NSView {
     // MARK: config
 
     private func loadMlxConfig() {
-        if !FileManager.default.fileExists(atPath: mlxConfigPath) {
-            // Hand-written servers go here; the app adds its own slot when you load an MLX model.
-            let defaultCfg: [[String: Any]] = []
-            if let data = try? JSONSerialization.data(withJSONObject: defaultCfg, options: .prettyPrinted) {
-                try? FileManager.default.createDirectory(
-                    atPath: (mlxConfigPath as NSString).deletingLastPathComponent,
-                    withIntermediateDirectories: true)
-                try? data.write(to: URL(fileURLWithPath: mlxConfigPath))
-            }
-        }
-        guard
-            let data = try? Data(contentsOf: URL(fileURLWithPath: mlxConfigPath)),
-            let arr = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]]
-        else { return }
+        let arr: [ServerFile.Entry]
+        do { arr = try mlxFile.entries() }
+        catch { model.operationError = error.localizedDescription; return }
         model.mlxServers = arr.map { d -> MlxServerState in
             let args = d["args"] as? [String] ?? []
             var weightsGB: Double = 0
-            if let mi = args.firstIndex(of: "--model"), mi + 1 < args.count {
-                let rawDir = AppPaths.expand(args[mi + 1])
+            if let path = AppPaths.flag("--model", in: args) {
+                let rawDir = AppPaths.expand(path)
                 let dir = (rawDir as NSString).resolvingSymlinksInPath
                 if let files = try? FileManager.default.contentsOfDirectory(atPath: dir) {
                     for f in files where f.hasSuffix(".safetensors") {
@@ -1030,31 +1066,31 @@ final class PressureGraphView: NSView {
     }
 
     func refreshOllama() {
+        ollamaGeneration &+= 1
         fetchOllamaPs()
         fetchOllamaTags()
         pollOllamaActivity()
     }
 
     func refreshMlx() {
-        let task = Process()
-        task.launchPath = "/bin/sh"
-        task.arguments = ["-c", "ps -axo pid=,rss=,command= | grep -E 'mlx_(v)?lm.*server' | grep -v grep"]
-        let pipe = Pipe()
-        task.standardOutput = pipe
-        task.standardError = FileHandle.nullDevice
+        guard !scanningMlx else { return }
+        scanningMlx = true
+        let generation = mlxGeneration
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            let processes = MlxProcess.discover()
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.scanningMlx = false
+                guard generation == self.mlxGeneration else { self.refreshMlx(); return }
+                if let processes { self.applyMlxProcesses(processes) }
+            }
+        }
+    }
+
+    private func applyMlxProcesses(_ processes: [MlxProcess]) {
         var claimed = Set<Int>()
-        if (try? task.run()) != nil {
-            let data = pipe.fileHandleForReading.readDataToEndOfFile()
-            task.waitUntilExit()
-            let out = String(data: data, encoding: .utf8) ?? ""
-            for line in out.split(separator: "\n") {
-                let parts = line.trimmingCharacters(in: .whitespaces).split(separator: " ", maxSplits: 2)
-                guard parts.count >= 2, let pid = Int(parts[0]), let rssKB = Int(parts[1]) else { continue }
-                let cmdline = parts.count > 2 ? String(parts[2]) : ""
-                let port = cmdline.range(of: "--port (\\d+)", options: .regularExpression)
-                    .flatMap { Int(cmdline[$0].dropFirst("--port ".count)) } ?? 0
-                let path = cmdline.range(of: "--model (.+?)(?= --[A-Za-z-]|$)", options: .regularExpression)
-                    .map { String(cmdline[$0].dropFirst("--model ".count)) }
+        for process in processes {
+                let (pid, rssKB, port, path) = (process.pid, process.rssKB, process.port, process.path)
                 // A port can have several saved profiles, but a live PID has only one owner.
                 let existing = model.mlxServers.indices.first {
                     !claimed.contains($0) && model.mlxServers[$0].pid == pid
@@ -1062,6 +1098,7 @@ final class PressureGraphView: NSView {
                 let configured = model.mlxServers.indices.first {
                     let server = model.mlxServers[$0]
                     return !claimed.contains($0) && server.configured && server.port == port
+                        && (!server.panel || panelMlxProcess?.processIdentifier == pid_t(pid))
                         && server.modelPath == path
                 }
                 if let i = existing ?? configured {
@@ -1073,14 +1110,13 @@ final class PressureGraphView: NSView {
                     claimed.insert(model.mlxServers.count)
                     model.mlxServers.append(MlxServerState(
                         name: path.map { libraryKey(.mlx, $0).name }
-                            ?? (cmdline.contains("mlx_vlm") ? "mlx-vlm" : "mlx server"),
+                            ?? (process.vision ? "mlx-vlm" : "mlx server"),
                         port: port, binary: "", args: path.map { ["--model", $0] } ?? [],
                         running: true, pid: pid,
                         rssGB: Double(rssKB) / 1_048_576.0,
                         keepRunning: false, configured: false
                     ))
                 }
-            }
         }
         for i in model.mlxServers.indices {
             if model.mlxServers[i].running, !claimed.contains(i) {
@@ -1089,11 +1125,13 @@ final class PressureGraphView: NSView {
                 model.mlxServers[i].rssGB = 0
             }
         }
+        model.mlxServers.removeAll { !$0.configured && !$0.running }
         pollMlxActivity()
         pushUpdate()
     }
 
     private func fetchOllamaPs() {
+        let generation = ollamaGeneration
         guard let url = URL(string: "\(ollamaBase)/api/ps") else { return }
         let req = URLRequest(url: url, timeoutInterval: 2.0)
         URLSession.shared.dataTask(with: req) { [weak self] data, resp, err in
@@ -1124,6 +1162,7 @@ final class PressureGraphView: NSView {
                 }
             }
             DispatchQueue.main.async {
+                guard self?.ollamaGeneration == generation else { return }
                 self?.model.ollamaUp = up
                 self?.model.loaded = models
                 self?.pushUpdate()
@@ -1132,6 +1171,7 @@ final class PressureGraphView: NSView {
     }
 
     private func fetchOllamaTags() {
+        let generation = ollamaGeneration
         guard let url = URL(string: "\(ollamaBase)/api/tags") else { return }
         let req = URLRequest(url: url, timeoutInterval: 2.0)
         URLSession.shared.dataTask(with: req) { [weak self] data, _, _ in
@@ -1142,6 +1182,7 @@ final class PressureGraphView: NSView {
                 names = arr.compactMap { $0["name"] as? String }
             }
             DispatchQueue.main.async {
+                guard self?.ollamaGeneration == generation else { return }
                 self?.model.installed = names
                 self?.pushUpdate()
             }
@@ -1161,7 +1202,7 @@ final class PressureGraphView: NSView {
     func pushUpdate() {
         trackSessions()
         logJobTransitions()
-        contentView?.rebuild()
+        if popover?.isShown == true { contentView?.rebuild() }
         debugContent?.rebuild()
     }
 
@@ -1174,13 +1215,23 @@ final class PressureGraphView: NSView {
             "model": name, "prompt": "", "keep_alive": keepAlive,
             "stream": false, "options": options
         ]
-        guard let url = URL(string: "\(ollamaBase)/api/generate") else { return }
+        guard let url = URL(string: "\(ollamaBase)/api/generate") else { report("Check the Ollama address."); return }
+        guard model.pendingLoads.insert(name).inserted else { return }
+        pushUpdate()
         var req = URLRequest(url: url, timeoutInterval: 180)
         req.httpMethod = "POST"
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.httpBody = try? JSONSerialization.data(withJSONObject: payload)
-        URLSession.shared.dataTask(with: req) { [weak self] _, _, _ in
+        URLSession.shared.dataTask(with: req) { [weak self] data, response, error in
+            let reason = error?.localizedDescription ?? data.flatMap {
+                (try? JSONSerialization.jsonObject(with: $0) as? [String: Any])?["error"] as? String
+            }
+            let status = (response as? HTTPURLResponse)?.statusCode ?? 0
             DispatchQueue.main.async {
+                self?.model.pendingLoads.remove(name)
+                if reason != nil || !(200..<300).contains(status) {
+                    self?.report("Ollama couldn’t change \(shortModelName(name)): \(reason ?? "HTTP \(status)")")
+                }
                 self?.refreshOllama()
             }
         }.resume()
@@ -1191,6 +1242,7 @@ final class PressureGraphView: NSView {
         postGenerate(model: name, keepAlive: 0)
     }
     func loadModel(_ name: String) {
+        guard canStart(.ollama) else { return }
         notePanelIntent(.ollama, name)
         postGenerate(model: name, keepAlive: "30m",
                      contextTokens: contextWindowTokens(for: .ollama, ref: name))
@@ -1207,7 +1259,9 @@ final class PressureGraphView: NSView {
         for s in model.mlxServers where s.running {
             let gb = s.weightsGB > 0 ? s.weightsGB : s.rssGB
             let item = FlushItem(label: "\(shortModelName(s.name)) on :\(s.port)") { [weak self] in self?.stopMlx(s) }
-            if s.panel { p.panel.append(item); p.panelGB += gb } else { p.external.append(item); p.externalGB += gb }
+            if s.panel, let process = panelMlxProcess, process.isRunning, Int(process.processIdentifier) == s.pid {
+                p.panel.append(item); p.panelGB += gb
+            } else { p.external.append(item); p.externalGB += gb }
         }
         for s in model.splashServers where s.running {
             let item = FlushItem(label: "\(s.shortName) on :\(s.port)") { [weak self] in self?.stopSplash(s) }
@@ -1233,24 +1287,30 @@ final class PressureGraphView: NSView {
     func stopMlx(_ srv: MlxServerState) {
         guard let pid = srv.pid else { return }
         notePanelIntent(.mlx, srv.modelPath)
-        let task = Process()
-        task.launchPath = "/bin/kill"
-        task.arguments = ["-TERM", "\(pid)"]
-        try? task.run()
+        guard MlxProcess.isCurrent(srv, pid: pid) else { refreshMlx(); return }
+        if kill(pid_t(pid), SIGTERM) != 0 { report("Couldn’t stop \(srv.name). Refresh and try again.") }
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
             self?.refreshMlx()
         }
     }
 
     func startMlx(_ srv: MlxServerState) {
+        guard canStart(.mlx) else { return }
+        guard !model.mlxServers.contains(where: { $0.running && $0.port == srv.port }) else {
+            report("Port \(srv.port) is in use. Stop that server before starting \(srv.name).")
+            return
+        }
         notePanelIntent(.mlx, srv.modelPath)
-        _ = launchMlx(srv)
+        let process = launchMlx(srv)
+        if srv.panel { panelMlxProcess = process }
+        if process == nil { report("Couldn’t start \(srv.name). Check the MLX executable and port.") }
     }
 
     static func mlxLogPath(port: Int) -> String { "\(AppPaths.logPrefix)-mlx-\(port).log" }
 
     @discardableResult
     private func launchMlx(_ srv: MlxServerState) -> Process? {
+        guard (1...65535).contains(srv.port), !srv.binary.isEmpty else { return nil }
         let task = Process()
         task.executableURL = URL(fileURLWithPath: srv.binary)
         task.arguments = srv.args
@@ -1260,6 +1320,8 @@ final class PressureGraphView: NSView {
         task.standardOutput = log ?? FileHandle.nullDevice
         task.standardError = log ?? FileHandle.nullDevice
         guard (try? task.run()) != nil else { return nil }
+        mlxGeneration &+= 1
+        mlxTails[srv.port] = nil
         if let i = model.mlxServers.firstIndex(where: {
             $0.name == srv.name && $0.port == srv.port && $0.binary == srv.binary && $0.args == srv.args
         }) {
@@ -1408,11 +1470,15 @@ final class PressureGraphView: NSView {
     }
 
     func refreshSplash() {
+        guard !scanningSplash else { return }
+        scanningSplash = true
+        splashGeneration &+= 1
         DispatchQueue.global(qos: .utility).async { [weak self] in
             let procs = AppDelegate.findSplashProcesses()
             let agentPids = AppDelegate.launchdPids()
             DispatchQueue.main.async {
                 guard let self else { return }
+                self.scanningSplash = false
                 self.applySplashProcesses(procs, agentPids: agentPids)
                 for srv in self.model.splashServers where srv.running {
                     self.fetchSplashStatus(id: srv.id, port: srv.port)
@@ -1527,7 +1593,7 @@ final class PressureGraphView: NSView {
         }
         // everything else is an ad-hoc `splash serve`
         let livePids = Set(procs.map(\.pid))
-        model.splashServers.removeAll { !$0.configured && !livePids.contains($0.pid ?? -1) }
+        model.splashServers.removeAll { !$0.configured && (!livePids.contains($0.pid ?? -1) || claimed.contains($0.pid ?? -1)) }
         for p in procs where !claimed.contains(p.pid) {
             if let i = model.splashServers.firstIndex(where: { !$0.configured && $0.pid == p.pid }) {
                 markRunning(i, pid: p.pid, proc: p)
@@ -1546,6 +1612,7 @@ final class PressureGraphView: NSView {
     }
 
     private func fetchSplashStatus(id: String, port: Int) {
+        let generation = splashGeneration
         guard let url = URL(string: "http://127.0.0.1:\(port)/status") else { return }
         URLSession.shared.dataTask(with: URLRequest(url: url, timeoutInterval: 2.0)) { [weak self] data, resp, _ in
             var obj: [String: Any]?
@@ -1553,8 +1620,8 @@ final class PressureGraphView: NSView {
                 obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
             }
             DispatchQueue.main.async {
-                guard let self,
-                      let i = self.model.splashServers.firstIndex(where: { $0.id == id && $0.running })
+                guard let self, self.splashGeneration == generation,
+                      let i = self.model.splashServers.firstIndex(where: { $0.id == id && $0.port == port && $0.running })
                 else { return }
                 guard let obj else {
                     self.model.splashServers[i].ready = false
@@ -1678,12 +1745,11 @@ final class PressureGraphView: NSView {
         model.ollamaSlots = ollamaSlots.mapValues { AppDelegate.activity($0) }
     }
 
-    /// The activity for a loaded model: its slot's, matched by context window (the log's
-    /// `n_ctx_slot` equals `/api/ps`'s `context_length`), else the only slot when there's one model.
+    /// Slot IDs repeat between runners. Don't present one runner's work on every row.
     static func activity(for m: OllamaLoaded, slots: [Int: ModelActivity]) -> ModelActivity? {
         let live = slots.values.filter { $0.live }
         if let ctx = m.contextLength, let hit = live.first(where: { $0.contextTokens == ctx }) { return hit }
-        if live.count == 1, slots.count == 1 { return live.first }
+        if !live.isEmpty, m.contextLength != nil, live.allSatisfy({ $0.contextTokens != nil }) { return nil }
         let last = slots.values.compactMap { $0.last }.max { $0.at < $1.at }
         return live.first ?? last.map { var a = ModelActivity(); a.live = false; a.last = $0; return a }
     }
@@ -1822,39 +1888,56 @@ final class PressureGraphView: NSView {
     func stopSplash(_ srv: SplashServerState) {
         guard let pid = srv.pid else { return }
         notePanelIntent(.splash, srv.model ?? srv.agentModel)
-        kill(pid_t(pid), SIGTERM)  // server.py shuts the engine down cleanly on TERM
+        guard AppDelegate.currentSplash(srv, pid: pid) else { refreshSplash(); return }
+        if kill(pid_t(pid), SIGTERM) != 0 { report("Couldn’t stop \(srv.shortName). Refresh and try again.") }
         for delay in [1.5, 5.0] {
             DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in self?.refreshSplash() }
         }
     }
 
-    /// Starts (or switches to) an agent via launchd, so the panel and the agents never race
-    /// for a port: whatever else serves that port is stopped first.
+    /// Reserve the port while switching to a saved server. Only stop recognized instances.
     func startSplash(_ srv: SplashServerState) {
-        guard let label = srv.label else { return }
+        guard let label = srv.label, canStart(.splash) else { return }
+        model.pendingSplashStart = label
         notePanelIntent(.splash, srv.agentModel)
         for s in model.splashServers where s.running && s.port == srv.port { notePanelIntent(.splash, s.model) }
-        freeSplashPort(srv.port, except: srv.id) { [weak self] in
-            self?.launchAgent(label)
+        freeSplashPort(srv.port, except: srv.id, jobID: nil) { [weak self] in
+            guard let self else { return }
+            if !self.launchAgent(label) {
+                self.model.pendingSplashStart = nil
+                self.report("Couldn’t start \(label). Check the saved server settings.")
+            } else {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 4) { [weak self] in
+                    guard let self, self.model.pendingSplashStart == label else { return }
+                    self.model.pendingSplashStart = nil
+                    self.refreshSplash()
+                }
+            }
         }
     }
 
     /// Point the panel's Splash slot at `modelID` ("org/repo:VARIANT") and start it.
     /// Splash downloads and verifies the model itself on first use.
     func serveInSplash(_ modelID: String, languageOnly: Bool = false) {
+        guard canStart(.splash) else { return }
         let engine = splashEngine(forModel: modelID)
         notePanelIntent(.splash, modelID)
         for s in model.splashServers where s.running && s.port == AppDelegate.panelSplashPort { notePanelIntent(.splash, s.model) }
-        model.hfJob = HFJob(target: .splash, model: modelID, status: "Stopping the server on :\(AppDelegate.panelSplashPort)…")
+        let job = HFJob(target: .splash, model: modelID, status: "Preparing \(engine)…")
+        model.hfJob = job
         pushUpdate()
-        freeSplashPort(AppDelegate.panelSplashPort, except: nil) { [weak self] in
-            guard let self else { return }
-            self.writePanelSplashAgent(model: modelID, languageOnly: languageOnly, engine: engine)
+        freeSplashPort(AppDelegate.panelSplashPort, except: nil, jobID: job.id) { [weak self] in
+            guard let self, self.model.activeJob?.id == job.id else { return }
+            do { try self.writePanelSplashAgent(model: modelID, languageOnly: languageOnly, engine: engine) }
+            catch { self.failJob(job.id, error.localizedDescription); return }
             let domain = "gui/\(getuid())"
             _ = AppDelegate.launchctl(["bootout", "\(domain)/\(AppDelegate.panelSplashLabel)"])
-            _ = AppDelegate.launchctl(["bootstrap", domain, self.panelSplashPlistPath])
             self.loadSplashAgents()
-            self.launchAgent(AppDelegate.panelSplashLabel)
+            guard AppDelegate.launchctl(["bootstrap", domain, self.panelSplashPlistPath]) == 0,
+                  self.launchAgent(AppDelegate.panelSplashLabel) else {
+                self.failJob(job.id, "Couldn’t start \(engine). Check the engine installation and try again.")
+                return
+            }
             self.model.hfJob?.status = "Starting \(engine)…"
             self.model.hfJob?.started = Date()
             self.pushUpdate()
@@ -1865,7 +1948,7 @@ final class PressureGraphView: NSView {
         (launchAgentsDir as NSString).appendingPathComponent("\(AppDelegate.panelSplashLabel).plist")
     }
 
-    private func writePanelSplashAgent(model modelID: String, languageOnly: Bool, engine: String) {
+    private func writePanelSplashAgent(model modelID: String, languageOnly: Bool, engine: String) throws {
         let home = AppPaths.home
         let cli = engine == "Splish" ? AppDelegate.splishRoot.map { "\($0)/splish" } ?? AppDelegate.splashCLI
                                      : AppDelegate.splashCLI
@@ -1886,60 +1969,66 @@ final class PressureGraphView: NSView {
         ]
         // fresh log per model, so progress and errors belong to this run
         FileManager.default.createFile(atPath: AppDelegate.panelSplashLog, contents: Data())
-        if let data = try? PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0) {
-            try? data.write(to: URL(fileURLWithPath: panelSplashPlistPath))
-        }
+        try FileManager.default.createDirectory(atPath: launchAgentsDir, withIntermediateDirectories: true)
+        let data = try PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0)
+        try data.write(to: URL(fileURLWithPath: panelSplashPlistPath), options: .atomic)
     }
 
-    /// SIGTERM every Splash server on `port` (except `id`), wait until the socket is free,
-    /// then continue. A server the scan hasn't listed yet still holds the port, so the
-    /// listener itself is checked; a foreign listener is reported instead of waiting.
-    private func freeSplashPort(_ port: Int, except id: String?, then next: @escaping () -> Void) {
-        let pids = model.splashServers
-            .filter { $0.running && $0.port == port && $0.id != id }
-            .compactMap(\.pid)
-        pids.forEach { kill(pid_t($0), SIGTERM) }
-        DispatchQueue.global(qos: .utility).async {
-            func report(_ reason: String) {
-                DispatchQueue.main.async {
-                    if var job = self.model.hfJob, job.target == .splash, !job.done {
-                        job.failed = true
-                        job.status = reason
-                    } else {
-                        let alert = NSAlert()
-                        alert.messageText = "Port :\(port) is in use"
-                        alert.informativeText = reason
-                        alert.runModal()
-                    }
-                    self.pushUpdate()
-                }
-            }
-            var signalled = Set(pids)
-            let deadline = Date().addingTimeInterval(60)
-            while Date() < deadline {
-                let listeners = AppDelegate.listeningPids(port: port)
-                if listeners.isEmpty {
-                    DispatchQueue.main.async(execute: next)
-                    return
-                }
-                var blocked: String?
-                for pid in listeners where !signalled.contains(pid) {
-                    let cmd = AppDelegate.commandLine(pid: pid)
-                    guard AppDelegate.isSplashCommand(cmd) else {
-                        blocked = "pid \(pid) — \(cmd)"
-                        break
-                    }
-                    signalled.insert(pid)
-                    kill(pid_t(pid), SIGTERM)
-                }
-                if let blocked {
-                    report("\(blocked) is listening on :\(port). Stop it, then try again.")
-                    return
-                }
-                usleep(250_000)
-            }
-            report(":\(port) is still busy after 60 s.")
+    private func failJob(_ id: UUID, _ reason: String) {
+        guard model.activeJob?.id == id else { return }
+        model.hfJob?.failed = true
+        model.hfJob?.status = reason
+        report(reason)
+    }
+
+    private static func currentSplash(_ server: SplashServerState, pid: Int) -> Bool {
+        if let label = server.label, launchdPids()[label] == pid { return true }
+        return findSplashProcesses().contains { $0.pid == pid && $0.port == server.port && $0.engine == server.engine }
+    }
+
+    /// Only stop the instances the user saw. Never infer ownership from a listener's name.
+    private func freeSplashPort(_ port: Int, except id: String?, jobID: UUID?, then next: @escaping () -> Void) {
+        func failed(_ reason: String) {
+            if let jobID { failJob(jobID, reason) }
+            else { model.pendingSplashStart = nil; report(reason) }
         }
+        let servers = model.splashServers.filter { $0.running && $0.port == port && $0.id != id }
+        let external = servers.filter { $0.label != AppDelegate.panelSplashLabel }
+        if !external.isEmpty {
+            let alert = NSAlert()
+            alert.messageText = "Switch servers on port \(port)?"
+            alert.informativeText = "This stops \(external.map(\.displayName).joined(separator: ", ")) and interrupts any requests it’s serving."
+            alert.addButton(withTitle: "Cancel")
+            alert.addButton(withTitle: "Switch Server").hasDestructiveAction = true
+            guard alert.runModal() == .alertSecondButtonReturn else {
+                if let jobID, model.activeJob?.id == jobID { model.hfJob = nil }
+                model.pendingSplashStart = nil
+                pushUpdate()
+                return
+            }
+        }
+        guard jobID == nil || model.activeJob?.id == jobID else { return }
+        for server in servers {
+            guard let pid = server.pid, AppDelegate.currentSplash(server, pid: pid), kill(pid_t(pid), SIGTERM) == 0 else {
+                failed("The server on port \(port) changed. Refresh and try again."); return
+            }
+        }
+        let pids = Set(servers.compactMap(\.pid))
+        let deadline = Date().addingTimeInterval(60)
+        func check() {
+            DispatchQueue.global(qos: .utility).async {
+                let listeners = AppDelegate.listeningPids(port: port)
+                let stillStopping = pids.contains { kill(pid_t($0), 0) == 0 }
+                DispatchQueue.main.async {
+                    guard jobID == nil || self.model.activeJob?.id == jobID else { return }
+                    if listeners.isEmpty, !stillStopping { next(); return }
+                    if !Set(listeners).isSubset(of: pids) || Date() >= deadline {
+                        failed("Port \(port) is in use. Stop the other server or choose a different port.")
+                    } else { DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { check() } }
+                }
+            }
+        }
+        check()
     }
 
     /// PIDs with a listening socket on `port`.
@@ -1949,28 +2038,19 @@ final class PressureGraphView: NSView {
             .compactMap { Int($0) }
     }
 
-    private static func commandLine(pid: Int) -> String {
-        shell("ps -o command= -p \(pid)").trimmingCharacters(in: .whitespacesAndNewlines)
-    }
-
-    /// Whether a listener is a Splash/Splish server (or its engine), so freeing a port may stop it.
-    private static func isSplashCommand(_ cmd: String) -> Bool {
-        cmd.contains("server/server.py") || cmd.contains("-m server.server")
-            || cmd.contains("install/launcher.py") || cmd.contains("engine/splash")
-    }
-
-    private func launchAgent(_ label: String) {
+    private func launchAgent(_ label: String) -> Bool {
         let domain = "gui/\(getuid())"
         if AppDelegate.launchctl(["kickstart", "\(domain)/\(label)"]) != 0 {
             // not bootstrapped (e.g. after a bootout) — load it, then start it
             let plist = AppPaths.userAgents().first { $0.label == label }?.path
                 ?? (launchAgentsDir as NSString).appendingPathComponent("\(label).plist")
-            _ = AppDelegate.launchctl(["bootstrap", domain, plist])
-            _ = AppDelegate.launchctl(["kickstart", "\(domain)/\(label)"])
+            guard AppDelegate.launchctl(["bootstrap", domain, plist]) == 0,
+                  AppDelegate.launchctl(["kickstart", "\(domain)/\(label)"]) == 0 else { return false }
         }
         for delay in [1.0, 3.0] {
             DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in self?.refreshSplash() }
         }
+        return true
     }
 
     @discardableResult
@@ -1995,6 +2075,7 @@ final class PressureGraphView: NSView {
             job.fraction = 1
             job.status = "Ready on :\(slot.port)"
         } else if let slot, slot.running, slot.ready, let served = slot.model {
+            job.failed = true
             job.status = "Serving \(served) on :\(slot.port) — not the requested model"
         } else if let slot, slot.running {
             job.status = slot.lastLog ?? "Starting Splash…"
@@ -2041,6 +2122,8 @@ final class PressureGraphView: NSView {
     /// GGUF and MLX repos together, by downloads; `recentOnly` keeps those created in the last 90 days.
     /// An empty query clears the results. Only the newest query's answer is kept.
     func searchHF(_ query: String, recentOnly: Bool) {
+        hfSearchGeneration &+= 1
+        let generation = hfSearchGeneration
         hfSearchTasks.forEach { $0.cancel() }
         hfSearchTasks = []
         let q = query.trimmingCharacters(in: .whitespaces)
@@ -2095,7 +2178,7 @@ final class PressureGraphView: NSView {
             task.resume()
         }
         group.notify(queue: .main) { [weak self] in
-            guard let self, self.hfPendingQuery == q else { return }
+            guard let self, self.hfSearchGeneration == generation, self.hfPendingQuery == q else { return }
             var repos = found
             if recentOnly {
                 let cutoff = Date().addingTimeInterval(-90 * 86_400)
@@ -2224,11 +2307,13 @@ final class PressureGraphView: NSView {
 
     /// Pull `hf.co/<repo>:<tag>` through Ollama's API with live progress, then load it.
     func pullToOllama(repo: String, tag: String) {
+        guard canStart(.ollama) else { return }
         let name = "hf.co/\(repo):\(tag)"
         pullTask?.cancel()
-        model.hfJob = HFJob(target: .ollama, model: name, status: "Contacting Ollama…")
+        let pull = HFJob(target: .ollama, model: name, status: "Contacting Ollama…")
+        model.hfJob = pull
         pushUpdate()
-        guard let url = URL(string: "\(ollamaBase)/api/pull") else { return }
+        guard let url = URL(string: "\(ollamaBase)/api/pull") else { failJob(pull.id, "Check the Ollama address."); return }
         var req = URLRequest(url: url, timeoutInterval: 3600)
         req.httpMethod = "POST"
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
@@ -2236,7 +2321,7 @@ final class PressureGraphView: NSView {
         pullTask = Task { [weak self] in
             func update(_ change: @escaping (inout HFJob) -> Void) {
                 DispatchQueue.main.async {
-                    guard let self, var job = self.model.hfJob, job.model == name else { return }
+                    guard let self, var job = self.model.activeJob, job.id == pull.id else { return }
                     change(&job)
                     self.model.hfJob = job
                     self.pushUpdate()
@@ -2250,6 +2335,7 @@ final class PressureGraphView: NSView {
                 }
                 var lastUpdate = Date.distantPast
                 var weightsTotal = 0.0   // track the big weights layer; small template/params layers follow it
+                var succeeded = false
                 for try await line in bytes.lines {
                     guard let obj = try? JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any] else { continue }
                     if let err = obj["error"] as? String {
@@ -2257,6 +2343,7 @@ final class PressureGraphView: NSView {
                         return
                     }
                     let status = obj["status"] as? String ?? ""
+                    if status == "success" { succeeded = true; break }
                     let total = (obj["total"] as? NSNumber)?.doubleValue ?? 0
                     let done = (obj["completed"] as? NSNumber)?.doubleValue ?? 0
                     if total > 0, total < weightsTotal { continue }
@@ -2274,10 +2361,16 @@ final class PressureGraphView: NSView {
                         }
                     }
                 }
-                update { $0.done = true; $0.fraction = 1; $0.status = "Pulled — loading into RAM" }
+                guard succeeded, !Task.isCancelled else {
+                    update { $0.failed = true; $0.status = "Download interrupted. Try again to resume." }
+                    return
+                }
                 DispatchQueue.main.async { [weak self] in
-                    self?.refreshOllama()
-                    self?.loadModel(name)
+                    guard let self, self.model.activeJob?.id == pull.id else { return }
+                    self.model.hfJob?.done = true
+                    self.model.hfJob?.fraction = 1
+                    self.model.hfJob?.status = "Downloaded \(shortModelName(name))"
+                    self.loadModel(name)
                 }
             } catch {
                 let cancelled = (error as? URLError)?.code == .cancelled || error is CancellationError
@@ -2312,7 +2405,9 @@ final class PressureGraphView: NSView {
     private var panelMlxProcess: Process?
 
     /// model_type values each server can load, read from the installed mlx_lm / mlx_vlm packages.
-    lazy var mlxTypes: (lm: Set<String>, vlm: Set<String>) = {
+    lazy var mlxTypes = readMlxTypes()
+
+    private func readMlxTypes() -> (lm: Set<String>, vlm: Set<String>) {
         let fm = FileManager.default
         let lib = ((mlxBinDir as NSString).deletingLastPathComponent as NSString).appendingPathComponent("lib")
         guard let py = (try? fm.contentsOfDirectory(atPath: lib))?.first(where: { $0.hasPrefix("python") }) else { return ([], []) }
@@ -2321,7 +2416,7 @@ final class PressureGraphView: NSView {
         let vlm = (try? fm.contentsOfDirectory(atPath: "\(site)/mlx_vlm/models")) ?? []
         return (Set(lm.filter { $0.hasSuffix(".py") }.map { String($0.dropLast(3)) }),
                 Set(vlm.filter { !$0.contains(".") && !$0.hasPrefix("_") }))
-    }()
+    }
 
     /// Which server runs a model type (vision models prefer mlx_vlm), or nil if neither knows it.
     func mlxServer(for modelType: String?, vision: Bool) -> String? {
@@ -2404,6 +2499,7 @@ final class PressureGraphView: NSView {
 
     /// Download `repo` into the Hugging Face cache (resumable), then serve it in the panel's MLX slot.
     func downloadToMlx(repo: String, sizeGB: Double, server: String) {
+        guard canStart(.mlx) else { return }
         cancelMlxDownload()
         model.hfJob = HFJob(target: .mlx, model: repo, status: "Starting download…")
         pushUpdate()
@@ -2411,6 +2507,7 @@ final class PressureGraphView: NSView {
     }
 
     private func runMlxDownload(repo: String, sizeGB: Double, server: String, xet: Bool) {
+        guard let jobID = model.activeJob?.id else { return }
         let p = Process()
         p.executableURL = URL(fileURLWithPath: "\(mlxBinDir)/python")
         p.arguments = ["-I", "-c", AppDelegate.hfDownloadScript, repo]
@@ -2423,17 +2520,20 @@ final class PressureGraphView: NSView {
         p.standardError = err
         let expected = sizeGB * 1_073_741_824
         var buffer = Data(), errTail = Data(), path: String?, best = 0.0
+        var finished = false
         let lock = NSLock()
         out.fileHandleForReading.readabilityHandler = { [weak self] h in
+            lock.lock()
+            defer { lock.unlock() }
+            guard !finished else { return }
             let chunk = h.availableData
             guard !chunk.isEmpty else { return }
-            lock.lock(); buffer.append(chunk)
+            buffer.append(chunk)
             var lines: [Data] = []
             while let nl = buffer.firstIndex(of: 0x0A) {
                 lines.append(buffer[buffer.startIndex..<nl])
                 buffer.removeSubrange(buffer.startIndex...nl)
             }
-            lock.unlock()
             for line in lines {
                 guard let obj = try? JSONSerialization.jsonObject(with: line) as? [String: Any] else { continue }
                 if let p = obj["path"] as? String { path = p; continue }
@@ -2444,7 +2544,7 @@ final class PressureGraphView: NSView {
                 best = max(best, min(done / total, 0.99))
                 let frac = best
                 DispatchQueue.main.async {
-                    guard let self, var job = self.model.hfJob, job.target == .mlx, job.model == repo, !job.failed else { return }
+                    guard let self, var job = self.model.activeJob, job.id == jobID, job.started == nil else { return }
                     job.fraction = frac
                     job.status = String(format: "Downloading %.1f / %.1f GB", frac * total / 1_073_741_824, total / 1_073_741_824)
                     self.model.hfJob = job
@@ -2453,28 +2553,36 @@ final class PressureGraphView: NSView {
             }
         }
         err.fileHandleForReading.readabilityHandler = { h in
+            lock.lock()
+            defer { lock.unlock() }
+            guard !finished else { return }
             let chunk = h.availableData
-            lock.lock(); errTail.append(chunk); if errTail.count > 4096 { errTail = errTail.suffix(4096) }; lock.unlock()
+            errTail.append(chunk)
+            if errTail.count > 4096 { errTail = errTail.suffix(4096) }
         }
         p.terminationHandler = { [weak self] proc in
             out.fileHandleForReading.readabilityHandler = nil
             err.fileHandleForReading.readabilityHandler = nil
-            let tail = String(data: out.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+            lock.lock()
+            finished = true
+            buffer.append(out.fileHandleForReading.readDataToEndOfFile())
+            errTail.append(err.fileHandleForReading.readDataToEndOfFile())
+            let tail = String(decoding: buffer, as: UTF8.self)
             if path == nil, let last = tail.split(separator: "\n").last,
                let obj = try? JSONSerialization.jsonObject(with: Data(last.utf8)) as? [String: Any] {
                 path = obj["path"] as? String
             }
-            lock.lock()
-            let errText = String(data: errTail, encoding: .utf8) ?? ""
+            let completedPath = path
+            let errText = String(decoding: errTail.suffix(4096), as: UTF8.self)
             lock.unlock()
             let status = proc.terminationStatus
             DispatchQueue.main.async {
-                guard let self, let job = self.model.hfJob, job.target == .mlx, job.model == repo, !job.failed, !job.done
+                guard let self, self.model.activeJob?.id == jobID
                 else { return }  // cancelled or replaced
                 self.mlxDownload = nil
-                if status == 0, let path {
+                if status == 0, let path = completedPath {
                     self.loadMlxCached()
-                    self.serveInMlx(path: path, repo: repo, server: server)
+                    self.serveInMlx(path: path, repo: repo, server: server, download: jobID)
                 } else if xet, proc.terminationReason == .exit {
                     self.model.hfJob?.status = "Retrying without Xet…"
                     self.pushUpdate()
@@ -2502,47 +2610,57 @@ final class PressureGraphView: NSView {
         mlxDownload = nil
     }
 
-    /// Point the panel's MLX slot at a model snapshot and start it; replaces what ran there.
-    func serveInMlx(path: String, repo: String, server: String) {
-        let port = AppDelegate.panelMlxPort
-        notePanelIntent(.mlx, path)
-        for s in model.mlxServers where s.running && s.port == port { notePanelIntent(.mlx, s.modelPath) }
-        if model.hfJob?.model != repo || model.hfJob?.target != .mlx {
-            model.hfJob = HFJob(target: .mlx, model: repo, status: "")
+    /// Never replace an unowned process, even when its model and port match a saved slot.
+    func serveInMlx(path: String, repo: String, server: String, download: UUID? = nil) {
+        if let download {
+            guard model.activeJob?.id == download else { return }
+        } else {
+            guard canStart(.mlx) else { return }
+            model.hfJob = HFJob(target: .mlx, model: repo, status: "Preparing MLX…")
         }
-        model.hfJob?.status = "Stopping the server on :\(port)…"
+        guard let jobID = model.activeJob?.id else { return }
+        let port = AppDelegate.panelMlxPort
+        guard (1...65535).contains(port) else { failJob(jobID, "Choose a valid MLX port."); return }
+        do { _ = try mlxFile.entries() } catch { failJob(jobID, error.localizedDescription); return }
+        let previous = panelMlxProcess
+        if model.mlxServers.contains(where: { $0.running && $0.port == port && (!$0.panel || previous?.isRunning != true || $0.pid != previous.map { Int($0.processIdentifier) }) }) {
+            failJob(jobID, "Another server is using port \(port). Stop it before switching models.")
+            return
+        }
+        model.hfJob?.status = "Preparing \(shortModelName(repo))…"
         model.hfJob?.fraction = nil
         pushUpdate()
-        let pids = model.mlxServers.filter { $0.running && $0.port == port }.compactMap(\.pid)
+        if let previous, previous.isRunning { previous.terminate() }
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            for pid in pids { kill(pid_t(pid), SIGTERM) }
             let deadline = Date().addingTimeInterval(10)
-            while Date() < deadline, pids.contains(where: { kill(pid_t($0), 0) == 0 }) { usleep(200_000) }
-            for pid in pids where kill(pid_t(pid), 0) == 0 { kill(pid_t(pid), SIGKILL) }
+            while Date() < deadline, previous?.isRunning == true { usleep(200_000) }
+            let occupied = previous?.isRunning == true || !AppDelegate.listeningPids(port: port).isEmpty
             DispatchQueue.main.async {
-                guard let self, let job = self.model.hfJob, job.target == .mlx, job.model == repo else { return }
-                let srv = self.writePanelMlxEntry(repo: repo, path: path, server: server)
-                self.panelMlxProcess = self.launchMlx(srv)
+                guard let self, self.model.activeJob?.id == jobID else { return }
+                guard !occupied else { self.failJob(jobID, "Port \(port) is still in use. Try again after the server stops."); return }
+                let srv: MlxServerState
+                do { srv = try self.writePanelMlxEntry(repo: repo, path: path, server: server, port: port) }
+                catch { self.failJob(jobID, error.localizedDescription); return }
+                self.notePanelIntent(.mlx, path)
+                guard let process = self.launchMlx(srv) else { self.failJob(jobID, "Couldn’t start \(server). Check the MLX installation."); return }
+                self.panelMlxProcess = process
                 self.model.hfJob?.status = "Loading \(shortModelName(repo))…"
                 self.model.hfJob?.started = Date()
                 self.pushUpdate()
-                self.watchPanelMlx(repo: repo)
+                self.watchPanelMlx(jobID: jobID, port: port)
             }
         }
     }
 
     /// Replace the panel's entry in mlx_servers.json, keeping hand-written entries untouched.
-    private func writePanelMlxEntry(repo: String, path: String, server: String) -> MlxServerState {
-        let port = AppDelegate.panelMlxPort
+    private func writePanelMlxEntry(repo: String, path: String, server: String, port: Int) throws -> MlxServerState {
         let binary = "\(mlxBinDir)/\(server)"
         let args = ["--model", path, "--port", "\(port)", "--host", "127.0.0.1"]
-        var arr = (try? Data(contentsOf: URL(fileURLWithPath: mlxConfigPath)))
-            .flatMap { try? JSONSerialization.jsonObject(with: $0) as? [[String: Any]] } ?? []
-        arr.removeAll { $0["panel"] as? Bool == true }
-        arr.append(["name": shortModelName(repo), "port": port, "binary": binary, "args": args,
-                    "keep_running": false, "panel": true])
-        if let data = try? JSONSerialization.data(withJSONObject: arr, options: [.prettyPrinted, .withoutEscapingSlashes]) {
-            try? data.write(to: URL(fileURLWithPath: mlxConfigPath))
+        try mlxFile.update { arr in
+            arr.removeAll { $0["panel"] as? Bool == true }
+            arr.append(["name": shortModelName(repo), "port": port, "binary": binary, "args": args,
+                        "keep_running": false, "panel": true])
+            return true
         }
         loadMlxConfig()
         refreshMlx()
@@ -2551,23 +2669,21 @@ final class PressureGraphView: NSView {
     }
 
     /// Poll the slot until it answers /v1/models, or report the last log line if it exits.
-    private func watchPanelMlx(repo: String) {
-        let port = AppDelegate.panelMlxPort
+    private func watchPanelMlx(jobID: UUID, port: Int) {
+        let deadline = Date().addingTimeInterval(300)
         Task { [weak self] in
             while true {
                 try? await Task.sleep(nanoseconds: 1_000_000_000)
                 let alive = await MainActor.run { () -> Bool? in
-                    guard let self, let job = self.model.hfJob, job.target == .mlx, job.model == repo,
-                          !job.done, !job.failed else { return nil }
+                    guard let self, self.model.activeJob?.id == jobID else { return nil }
                     return self.panelMlxProcess?.isRunning ?? false
                 }
                 guard let alive else { return }
-                if !alive {
-                    let log = (try? String(contentsOfFile: AppDelegate.mlxLogPath(port: port), encoding: .utf8)) ?? ""
-                    let last = log.split(separator: "\n").last { !$0.trimmingCharacters(in: .whitespaces).isEmpty }
+                if !alive || Date() > deadline {
+                    let reason = alive ? "MLX hasn’t responded after five minutes. Check the server log."
+                        : AppDelegate.lastLogLine(AppDelegate.mlxLogPath(port: port)) ?? "MLX stopped before it was ready."
                     await MainActor.run {
-                        self?.model.hfJob?.failed = true
-                        self?.model.hfJob?.status = last.map(String.init) ?? "Server exited — see \(AppDelegate.mlxLogPath(port: port))"
+                        self?.failJob(jobID, reason)
                         self?.refreshMlx()
                     }
                     return
@@ -2576,6 +2692,7 @@ final class PressureGraphView: NSView {
                 req.httpMethod = "GET"
                 if let (_, resp) = try? await URLSession.shared.data(for: req), (resp as? HTTPURLResponse)?.statusCode == 200 {
                     await MainActor.run {
+                        guard self?.model.activeJob?.id == jobID, self?.panelMlxProcess?.isRunning == true else { return }
                         self?.model.hfJob?.done = true
                         self?.model.hfJob?.fraction = 1
                         self?.model.hfJob?.status = "Ready on :\(port)"
@@ -2595,15 +2712,18 @@ final class PressureGraphView: NSView {
             case .ollama:
                 pullTask?.cancel()
             case .splash:
-                if let slot = model.splashServers.first(where: { $0.label == AppDelegate.panelSplashLabel }) {
-                    stopSplash(slot)
+                if job.started != nil {
+                    // A quick Cancel can precede the first process scan. The panel's
+                    // private launchd label is authoritative even before a row appears.
+                    let label = AppDelegate.panelSplashLabel
+                    if let pid = AppDelegate.launchdPids()[label] {
+                        stopSplash(SplashServerState(port: AppDelegate.panelSplashPort, label: label, pid: pid, model: job.model))
+                    }
                 }
             case .mlx:
                 if mlxDownload != nil {
                     cancelMlxDownload()
-                } else if let slot = model.mlxServers.first(where: { $0.panel && $0.running }) {
-                    stopMlx(slot)
-                } else {
+                } else if job.started != nil, panelMlxProcess?.isRunning == true {
                     panelMlxProcess?.terminate()
                 }
             }
@@ -2677,7 +2797,7 @@ struct LibraryInstance {
     var languageOnly = false           // Splash: installed without the vision tower
     var engine: String? = nil          // Splash: "Splish" when installed in a Splish checkout
 
-    var id: String { "\(backend.rawValue)\(engine.map { "-" + $0.lowercased() } ?? "")|\(ref)" }
+    var id: String { "\(backend.rawValue)|\(assembly ?? ref)" }
     /// Where this copy lives, as the user knows it ("Splish" rather than "Splash" for a checkout).
     var place: String { engine ?? backend.title }
 }
@@ -2875,7 +2995,7 @@ enum LibraryScanner {
         }
         if remembered != known, !LibraryStore.readOnly, !CommandLine.arguments.contains("--dump-library"),
            let data = try? JSONSerialization.data(withJSONObject: remembered, options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]) {
-            try? data.write(to: URL(fileURLWithPath: preparedSourcesPath))
+            try? data.write(to: URL(fileURLWithPath: preparedSourcesPath), options: .atomic)
         }
         return out
     }
@@ -3024,7 +3144,9 @@ enum LibraryScanner {
             var all: [String: Double] = [:]
             let blobsDir = "\(dir)/blobs"
             for b in (try? fm.contentsOfDirectory(atPath: blobsDir)) ?? [] {
-                all["\(blobsDir)/\(b)"] = fileSize("\(blobsDir)/\(b)")
+                let path = "\(blobsDir)/\(b)"
+                guard !b.hasSuffix(".incomplete"), files.contains(where: { $0.blob == path }) else { continue }
+                all[path] = fileSize(path)
             }
             add(repo.lowercased(), name: shortModelName(repo), repo: repo, LibraryInstance(
                 backend: .mlx, ref: snap, repo: repo, repoDir: dir,
@@ -3136,26 +3258,6 @@ enum LibraryScanner {
         return total
     }
 
-    /// Remove blobs from the HF cache with their snapshot links; a repo with no weights
-    /// and no Splash pins left is removed entirely.
-    static func removeHubBlobs(_ blobs: Set<String>) throws {
-        let fm = FileManager.default
-        let hub = AppDelegate.hfHubDir
-        let safe = blobs.filter { $0.hasPrefix(hub + "/models--") && $0.contains("/blobs/") }
-        let byRepo = Dictionary(grouping: safe) { (($0 as NSString).deletingLastPathComponent as NSString).deletingLastPathComponent }
-        for (dir, list) in byRepo {
-            let set = Set(list)
-            for f in hubFiles(repoDir: dir) where set.contains(f.blob) { try? fm.removeItem(atPath: f.link) }
-            for blob in list where fm.fileExists(atPath: blob) {
-                do { try fm.removeItem(atPath: blob) } catch { throw DeleteError.failed("Couldn't remove \(blob): \(error.localizedDescription)") }
-            }
-            // projectors (mmproj) alone don't keep a repo alive
-            let weightsLeft = hubFiles(repoDir: dir).contains { ggufQuantTag($0.name) != nil || $0.name.hasSuffix(".safetensors") }
-            let pins = (try? fm.contentsOfDirectory(atPath: "\(dir)/refs/splash")) ?? []
-            if !weightsLeft, pins.isEmpty { try? fm.removeItem(atPath: dir) }
-        }
-    }
-
     /// Splash's own pin owner: sha256 of the resolved install folder + link name (install/hub.py pin_owner).
     static func splashPinOwner(_ link: String) -> String {
         let parent = ((link as NSString).deletingLastPathComponent as NSString).resolvingSymlinksInPath
@@ -3165,23 +3267,23 @@ enum LibraryScanner {
 
     /// Unlink a Splash install, drop its pins and its assembly. Runs under Splash's install lock.
     static func removeSplashInstall(_ inst: LibraryInstance) throws {
+        try withStoreLocks(AppDelegate.splashModelRoots) { try unlinkSplashInstall(inst) }
+    }
+
+    static func unlinkSplashInstall(_ inst: LibraryInstance) throws {
         let fm = FileManager.default
-        let place = inst.assembly ?? inst.links.first ?? ""
-        let dir = AppDelegate.splashModelRoots.first { place.hasPrefix($0 + "/") } ?? AppDelegate.splashModelsDir
-        let lockPath = "\(dir)/.install.lock"
-        let fd = open(lockPath, O_RDWR | O_CREAT, 0o644)
-        guard fd >= 0 else { throw DeleteError.failed("Couldn't open Splash's install lock") }
-        defer { close(fd) }
-        guard flock(fd, LOCK_EX | LOCK_NB) == 0 else {
-            throw DeleteError.failed("Splash is installing a model — try again when it's done")
-        }
-        defer { flock(fd, LOCK_UN) }
+        guard let assembly = inst.assembly,
+              let dir = AppDelegate.splashModelRoots.first(where: { assembly.hasPrefix($0 + "/.resolved/") }),
+              readJSON("\(assembly)/model.json")?["model"] as? String == inst.ref,
+              !inst.links.isEmpty, inst.links.allSatisfy({
+                  $0.hasPrefix(dir + "/") && ($0 as NSString).resolvingSymlinksInPath == assembly
+              }) else { throw DeleteError.failed("The Splash installation changed. Refresh and try again.") }
 
         // read while the install is still linked: entries prepared from it may serve another install too
         let entries = preparedEntries()
         var others = assemblyBlobs()
-        let mine = inst.assembly.flatMap { preparedUsage(entries, assemblies: others)[$0] }.map { Set($0.keys) } ?? []
-        if let assembly = inst.assembly { others.removeValue(forKey: assembly) }
+        let mine = Set(preparedUsage(entries, assemblies: others)[assembly]?.keys.map { $0 } ?? [])
+        others.removeValue(forKey: assembly)
 
         for link in inst.links where link.hasPrefix(dir + "/") {
             let owner = splashPinOwner(link)
@@ -3190,18 +3292,17 @@ enum LibraryScanner {
                 try? fm.removeItem(atPath: "\(pins)/\(owner)")
                 if ((try? fm.contentsOfDirectory(atPath: pins)) ?? []).isEmpty { try? fm.removeItem(atPath: pins) }
             }
-            try? fm.removeItem(atPath: link)
+            try fm.removeItem(atPath: link)
         }
-        guard let assembly = inst.assembly, assembly.hasPrefix(dir + "/.resolved/") else { return }
         let metadata = readJSON("\(assembly)/model.json")?["metadata"] as? String
-        try? fm.removeItem(atPath: assembly)
+        try fm.removeItem(atPath: assembly)
         // this install's prepared weights, unless another install (or the other engine) uses them
         let kept = Set(preparedUsage(entries, assemblies: others).values.flatMap(\.keys))
         for weights in mine where !kept.contains(weights) {
             let entry = (weights as NSString).deletingLastPathComponent
             if entry.hasPrefix(splashWeightCache + "/") { removePreparedEntry(entry) }
         }
-        if let metadata {
+        if let metadata, !metadata.isEmpty, !metadata.contains("/"), metadata != ".", metadata != ".." {
             let inUse = ((try? fm.contentsOfDirectory(atPath: "\(dir)/.resolved")) ?? [])
                 .compactMap { readJSON("\(dir)/.resolved/\($0)/model.json")?["metadata"] as? String }
             if !inUse.contains(metadata) { try? fm.removeItem(atPath: "\(dir)/.metadata/\(metadata)") }
@@ -3234,15 +3335,22 @@ final class LibraryStore {
     private let libraryPath = "\(LibraryStore.dir)/library.json"
     private let historyPath = "\(LibraryStore.dir)/history.jsonl"
     private(set) var models: [String: Stats] = [:]
+    private(set) var readError: String?
 
     init() {
         try? FileManager.default.createDirectory(atPath: LibraryStore.dir, withIntermediateDirectories: true)
         let dec = JSONDecoder()
         dec.dateDecodingStrategy = .iso8601
-        if let data = FileManager.default.contents(atPath: libraryPath), let file = try? dec.decode(File.self, from: data) {
-            models = file.models
+        if FileManager.default.fileExists(atPath: libraryPath) {
+            do {
+                let file = try dec.decode(File.self, from: Data(contentsOf: URL(fileURLWithPath: libraryPath)))
+                guard file.version == 1 else { throw ModelOperationError("Unsupported library version.") }
+                models = file.models
+            } catch {
+                readError = "Can’t read library.json. Favorites and settings won’t be saved. Your file is unchanged."
+            }
         }
-        trimHistory()
+        if !LibraryStore.readOnly { trimHistory() }
     }
 
     func stats(_ key: String) -> Stats? { models[key] }
@@ -3268,10 +3376,10 @@ final class LibraryStore {
     }
 
     /// Debug windows (`--window`) look but don't touch: no favorites, stats or history are written.
-    static let readOnly = CommandLine.arguments.contains("--window")
+    static let readOnly = CommandLine.arguments.contains { ["--window", "--dump-library", "--dump-engines"].contains($0) }
 
     func save() {
-        guard !LibraryStore.readOnly else { return }
+        guard !LibraryStore.readOnly, readError == nil else { return }
         let enc = JSONEncoder()
         enc.dateEncodingStrategy = .iso8601
         enc.outputFormatting = [.prettyPrinted, .sortedKeys]
@@ -3289,9 +3397,8 @@ final class LibraryStore {
         else { return }
         line.append(0x0A)
         if let h = FileHandle(forWritingAtPath: historyPath) {
-            h.seekToEndOfFile()
-            h.write(line)
-            try? h.close()
+            defer { try? h.close() }
+            do { try h.seekToEnd(); try h.write(contentsOf: line) } catch { return }
         } else {
             FileManager.default.createFile(atPath: historyPath, contents: line)
         }
@@ -3486,9 +3593,9 @@ extension AppDelegate {
     /// Downloads and model starts started from the panel, logged once per state change.
     func logJobTransitions() {
         guard let job = model.hfJob else { return }
-        let state = "\(job.target.rawValue)|\(job.model)|\(job.done)|\(job.failed)|\(job.started != nil)"
+        let state = "\(job.id)|\(job.done)|\(job.failed)|\(job.started != nil)"
         guard state != lastJobLogged else { return }
-        let firstSight = !lastJobLogged.hasPrefix("\(job.target.rawValue)|\(job.model)|")
+        let firstSight = !lastJobLogged.hasPrefix("\(job.id)|")
         lastJobLogged = state
         let fields: [String: Any] = ["backend": job.target.rawValue.lowercased(), "ref": job.model]
         if job.failed {
@@ -3586,25 +3693,27 @@ extension AppDelegate {
 
     /// Why a copy can't be deleted right now, or nil.
     func deleteBlocker(_ inst: LibraryInstance) -> String? {
-        if let job = model.hfJob, !job.done, !job.failed,
-           let repo = inst.repo, job.model.lowercased().contains(repo.lowercased()) {
-            return "A download or start for this model is in progress"
+        if model.deleting { return "Another deletion is in progress." }
+        if model.activeJob != nil || model.pendingSplashStart != nil || !model.pendingLoads.isEmpty {
+            return "Wait for the current model operation to finish."
         }
+        if model.engineJobs.values.contains(where: { !$0.failed }) { return "Wait for engine maintenance to finish." }
         switch inst.backend {
         case .ollama:
             if !model.ollamaUp { return "Ollama isn't running — start it to delete" }
             if model.loaded.contains(where: { $0.name == inst.ref }) { return "Loaded in Ollama — eject it first" }
         case .mlx:
             guard let dir = inst.repoDir else { return nil }
-            if let s = model.mlxServers.first(where: { $0.running && ($0.modelPath ?? "").hasPrefix(dir + "/") }) {
+            let location = ModelLocation(repo: inst.repo, directory: dir)
+            if let s = model.mlxServers.first(where: { $0.running && location.matches($0.modelPath) }) {
                 return "Served by MLX on :\(s.port) — stop it first"
             }
-            if let s = model.mlxServers.first(where: { $0.configured && !$0.panel && ($0.modelPath ?? "").hasPrefix(dir + "/") }) {
+            if let s = model.mlxServers.first(where: { $0.configured && !$0.panel && location.matches($0.modelPath) }) {
                 return "Pinned by “\(s.name)” in mlx_servers.json"
             }
         case .splash:
             let id = inst.ref.lowercased()
-            if let s = model.splashServers.first(where: { $0.running && $0.model?.lowercased() == id }) {
+            if let s = model.splashServers.first(where: { $0.running && ($0.model ?? $0.agentModel)?.lowercased() == id }) {
                 return "Served by Splash on :\(s.port) — stop it first"
             }
             if let s = model.splashServers.first(where: {
@@ -3623,40 +3732,61 @@ extension AppDelegate {
     func deleteFromLibrary(_ targets: [LibraryInstance], key: String, name: String,
                            completion: @escaping (String?) -> Void) {
         guard let snap = model.library else { completion("Library not scanned yet"); return }
+        guard !targets.isEmpty, targets.allSatisfy({ target in snap.instances.contains { $0.id == target.id && $0.files == target.files } }) else {
+            completion("The Library changed. Check the model and try again."); return
+        }
+        if let blocker = targets.compactMap(deleteBlocker).first { completion(blocker); return }
+        model.deleting = true
+        let config = mlxFile
+        pushUpdate()
         let freed = LibraryScanner.bytesFreed(targets, in: snap)
         let ids = Set(targets.map(\.id))
         var kept = Set<String>()
         for i in snap.instances where !ids.contains(i.id) { kept.formUnion(i.files.keys) }
         var hubGone = Set<String>()
-        for t in targets where t.backend != .ollama { for p in t.files.keys where !kept.contains(p) { hubGone.insert(p) } }
+        for t in targets where t.backend != .ollama {
+            for path in t.files.keys where !kept.contains(path) && !path.hasPrefix(LibraryScanner.splashWeightCache + "/") {
+                hubGone.insert(path)
+            }
+        }
         let allGone = snap.models.first { $0.key == key }.map { $0.instances.allSatisfy { ids.contains($0.id) } } ?? true
         let base = ollamaBase
 
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             var failure: String?
-            for t in targets {
-                do {
-                    switch t.backend {
-                    case .ollama: try AppDelegate.ollamaDelete(t.ref, base: base)
-                    case .splash: try LibraryScanner.removeSplashInstall(t)
-                    case .mlx, .hf: break
+            do {
+                for target in targets where target.backend == .mlx {
+                    guard let dir = target.repoDir else { throw ModelOperationError("Unknown model folder.") }
+                    let location = ModelLocation(repo: target.repo, directory: dir)
+                    let configured = try config.entries().contains { row in
+                        row["panel"] as? Bool != true && location.matches(AppPaths.flag("--model", in: row["args"] as? [String] ?? []))
                     }
-                } catch {
-                    failure = error.localizedDescription
-                    break
+                    guard !configured, let running = MlxProcess.discover(), !running.contains(where: { location.matches($0.path) }) else {
+                        throw ModelOperationError("MLX is using this model or its status couldn’t be verified.")
+                    }
                 }
-            }
-            if failure == nil {
-                do { try LibraryScanner.removeHubBlobs(hubGone) } catch { failure = error.localizedDescription }
-            }
+                for t in targets where t.backend == .ollama { try AppDelegate.ollamaDelete(t.ref, base: base) }
+                if targets.contains(where: { $0.backend != .ollama }) {
+                    try LibraryScanner.withStoreLocks(AppDelegate.splashModelRoots) {
+                        let removing = Set(targets.compactMap(\.assembly))
+                        let assemblies = LibraryScanner.assemblyBlobs()
+                        guard assemblies.allSatisfy({ removing.contains($0.key) || $0.value.isDisjoint(with: hubGone) }) else {
+                            throw ModelOperationError("Shared files changed. Review the new deletion estimate.")
+                        }
+                        for t in targets where t.backend == .splash { try LibraryScanner.unlinkSplashInstall(t) }
+                        try LibraryScanner.removeHubBlobs(hubGone)
+                    }
+                }
+            } catch { failure = error.localizedDescription }
             DispatchQueue.main.async {
                 guard let self else { return }
+                self.model.deleting = false
                 self.store.log(failure == nil ? "delete" : "delete_fail", [
                     "key": key, "backends": targets.map(\.backend.rawValue), "refs": targets.map(\.ref),
                     "freedGB": oneDecimal(freed / 1_073_741_824), "error": failure ?? NSNull(),
                 ])
                 if failure == nil, allGone { self.store.update(key, name: name) { $0.deletedAt = Date() } }
-                if targets.contains(where: { $0.backend == .mlx }) { self.dropPanelMlxEntry(for: targets) }
+                if failure == nil, targets.contains(where: { $0.backend == .mlx }) { self.dropPanelMlxEntry(for: targets) }
                 self.refreshOllama()
                 self.loadMlxCached()
                 self.loadSplashInstalled()
@@ -3667,7 +3797,7 @@ extension AppDelegate {
     }
 
     static func ollamaDelete(_ name: String, base: String) throws {
-        guard let url = URL(string: "\(base)/api/delete") else { return }
+        guard let url = URL(string: "\(base)/api/delete") else { throw ModelOperationError("Check the Ollama address.") }
         var req = URLRequest(url: url, timeoutInterval: 60)
         req.httpMethod = "DELETE"
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
@@ -3689,19 +3819,18 @@ extension AppDelegate {
 
     /// The panel's MLX slot shouldn't point at a model that is gone.
     private func dropPanelMlxEntry(for targets: [LibraryInstance]) {
-        let dirs = targets.compactMap(\.repoDir)
-        guard let data = try? Data(contentsOf: URL(fileURLWithPath: mlxConfigPath)),
-              var arr = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] else { return }
-        let before = arr.count
-        arr.removeAll { entry in
-            guard entry["panel"] as? Bool == true, let args = entry["args"] as? [String],
-                  let i = args.firstIndex(of: "--model"), i + 1 < args.count else { return false }
-            return dirs.contains { args[i + 1].hasPrefix($0 + "/") }
-        }
-        guard arr.count != before,
-              let out = try? JSONSerialization.data(withJSONObject: arr, options: [.prettyPrinted, .withoutEscapingSlashes])
-        else { return }
-        try? out.write(to: URL(fileURLWithPath: mlxConfigPath))
+        let removed = targets.filter { $0.backend == .mlx }.compactMap(\.repoDir)
+        do {
+            try mlxFile.update { rows in
+                let count = rows.count
+                rows.removeAll { row in
+                    guard row["panel"] as? Bool == true, let args = row["args"] as? [String],
+                          let path = AppPaths.flag("--model", in: args) else { return false }
+                    return removed.contains { path.hasPrefix($0 + "/") }
+                }
+                return count != rows.count
+            }
+        } catch { report(error.localizedDescription); return }
         loadMlxConfig()
         refreshMlx()
     }
@@ -3992,6 +4121,7 @@ enum EngineScripts {
     static let splashRelease = #"""
     set -eu
     v="$1"; wrapper="$2"; dest="$HOME/splash-$v"
+    [ ! -e "$dest" ] && [ ! -L "$dest" ] || { echo "$dest already exists. Move it aside first."; exit 1; }
     tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
     url="https://github.com/incoai/splash/releases/download/$v/splash-$v-arm64-macos26.tar.gz"
     echo "==> Downloading Splash $v"
@@ -4005,19 +4135,21 @@ enum EngineScripts {
     src=$(find "$tmp" -mindepth 1 -maxdepth 1 -type d -name 'splash-*' | head -1)
     [ -n "$src" ] && [ -f "$src/release.json" ] && [ -x "$src/engine/splash" ] && [ -f "$src/install/launcher.py" ] \
       || { echo "The archive doesn't look like a Splash release"; exit 1; }
-    if [ -e "$dest" ]; then mv "$dest" "$tmp/previous"; fi
-    mv "$src" "$dest" || { [ ! -e "$tmp/previous" ] || mv "$tmp/previous" "$dest"; exit 1; }
-    echo "==> Pointing the splash command at $v"
+    echo "==> Checking Splash"
+    "$src/python/bin/python3" -B "$src/install/launcher.py" --version
     mkdir -p "$(dirname "$wrapper")"
-    cat > "$wrapper.new" <<EOF
+    cat > "$tmp/wrapper" <<EOF
     #!/bin/sh
     export PYTHONDONTWRITEBYTECODE=1
     exec "\$HOME/splash-$v/python/bin/python3" -u "\$HOME/splash-$v/install/launcher.py" "\$@"
     EOF
-    chmod 755 "$wrapper.new"
-    mv "$wrapper.new" "$wrapper"
-    echo "==> Checking"
-    "$wrapper" --version
+    chmod 755 "$tmp/wrapper"
+    echo "==> Pointing the splash command at $v"
+    mv "$src" "$dest"
+    if ! "$dest/python/bin/python3" -B "$dest/install/launcher.py" --version || ! mv "$tmp/wrapper" "$wrapper"; then
+      mv "$dest" "$tmp/failed"
+      exit 1
+    fi
     """#
 
     static let splishBuild = #"""
@@ -4060,12 +4192,15 @@ enum EngineScripts {
       sleep 1
     fi
     echo "==> Installing"
-    rm -rf "$dest.new"
-    ditto "$app" "$dest.new"
+    ditto "$app" "$tmp/staged.app"
     if [ -e "$dest" ]; then mv "$dest" "$tmp/Ollama-previous.app"; fi
-    mv "$dest.new" "$dest" || { [ ! -e "$tmp/Ollama-previous.app" ] || mv "$tmp/Ollama-previous.app" "$dest"; exit 1; }
-    echo "==> Starting Ollama"
-    open -a "$dest"
+    if ! mv "$tmp/staged.app" "$dest" || ! open -a "$dest"; then
+      if [ -e "$dest" ]; then mv "$dest" "$tmp/failed.app"; fi
+      if [ -e "$tmp/Ollama-previous.app" ]; then
+        mv "$tmp/Ollama-previous.app" "$dest" || { trap - EXIT; echo "Previous version saved in $tmp"; exit 1; }
+      fi
+      exit 1
+    fi
     """#
 
     /// $1 the venv's bin folder, then the packages to upgrade.
@@ -4229,6 +4364,9 @@ extension AppDelegate {
 
     /// Why an engine can't be installed, updated or removed right now, or nil.
     func engineBlocker(_ k: EngineKind, removing: Bool, ignoring jobID: UUID? = nil) -> String? {
+        if model.deleting { return "A model is being deleted" }
+        if k == .ollama, !model.pendingLoads.isEmpty { return "Ollama is changing loaded models" }
+        if k == .splash || k == .splish, model.pendingSplashStart != nil { return "A saved server is starting" }
         if let j = model.engineJobs[k], !j.failed, j.id != jobID {
             return "\(j.action) \(k.rawValue) — wait for it to finish"
         }
@@ -4341,6 +4479,11 @@ extension AppDelegate {
                 let failure: String? = ok ? nil : (AppDelegate.lastEngineLogLine(k) ?? "exit status \(t.terminationStatus)")
                 self.model.engineJobs[k]?.step = "Refreshing engine details…"
                 done?(ok)
+                if k == .mlx {
+                    self.mlxTypes = self.readMlxTypes()
+                    self.loadMlxCached()
+                    self.rescanLibrary()
+                }
                 self.pushUpdate()
                 self.refreshAll()
                 self.rescanEngines { [weak self] in
@@ -4456,12 +4599,11 @@ extension AppDelegate {
             let path = agent.path, label = agent.label, plist = agent.plist
             guard let command = AppPaths.agentCommand(plist) else { continue }
             let exe = command.exe
-            let name = (exe as NSString).lastPathComponent
-            let real = (exe as NSString).resolvingSymlinksInPath
-            let match = k == .splash
-                ? name == "splash"
-                : name == "splish" && (AppDelegate.splishRoot.map { real.hasPrefix($0 + "/") } ?? true)
-            if match { out.append((path, label, plist)) }
+            guard command.args.first == "serve", exe.hasPrefix("/") else { continue }
+            let managed = k == .splash ? AppDelegate.splashCLI : AppDelegate.splishRoot.map { "\($0)/splish" }
+            if let managed, (exe as NSString).resolvingSymlinksInPath == (managed as NSString).resolvingSymlinksInPath {
+                out.append((path, label, plist))
+            }
         }
         return out
     }
@@ -4496,7 +4638,7 @@ extension AppDelegate {
         case .splash, .splish:
             plan.notes.append("models stay in the HF cache")
         }
-        let store = k == .splash ? AppDelegate.splashModelsDir : st.root.map { "\($0)/install/models" }
+        let store = k == .splash ? AppDelegate.splashModelsDir : (k == .splish ? st.root.map { "\($0)/install/models" } : nil)
         let last = (k == .splash || k == .splish) && replacementCommand(for: k) == nil
         DispatchQueue.global(qos: .userInitiated).async {
             if let store {
@@ -4519,7 +4661,7 @@ extension AppDelegate {
         guard let job = beginEngineJob(k, action: "Removing", step: "Removing…") else { return }
         let agents = engineAgents(k)
         let replacement = replacementCommand(for: k)
-        let store = k == .splash ? AppDelegate.splashModelsDir : st.root.map { "\($0)/install/models" }
+        let store = k == .splash ? AppDelegate.splashModelsDir : (k == .splish ? st.root.map { "\($0)/install/models" } : nil)
         let last = (k == .splash || k == .splish) && replacement == nil
         let domain = "gui/\(getuid())"
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
@@ -4588,12 +4730,20 @@ extension AppDelegate {
                         let path = env["PATH"] ?? "/usr/bin:/bin"
                         if !path.split(separator: ":").contains("/usr/sbin") { env["PATH"] = path + ":/usr/sbin:/sbin" }
                         plist["EnvironmentVariables"] = env
-                        if let data = try? PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0) {
-                            try? data.write(to: URL(fileURLWithPath: a.path))
+                        do {
+                            let data = try PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0)
+                            try data.write(to: URL(fileURLWithPath: a.path), options: .atomic)
+                        } catch {
+                            failure = "Couldn’t update \(a.label): \(error.localizedDescription)"
+                            break
                         }
                     }
                     // launchd keeps the old program until the job is loaded again (the panel's Start loads it)
                     _ = EngineScanner.run("/bin/launchctl", ["bootout", "\(domain)/\(a.label)"])
+                    if !EngineScanner.run("/bin/launchctl", ["print", "\(domain)/\(a.label)"]).isEmpty {
+                        failure = "Couldn’t unload \(a.label). Check Login Items and try again."
+                        break
+                    }
                 }
             }
             DispatchQueue.main.async {
@@ -4613,6 +4763,7 @@ extension AppDelegate {
                 }
                 self.model.engineJobs[k]?.step = "Refreshing engine details…"
                 self.pushUpdate()
+                if k == .mlx { self.mlxTypes = self.readMlxTypes(); self.loadMlxCached() }
                 self.loadSplashAgents()
                 self.refreshAll()
                 self.rescanLibrary()
@@ -4650,15 +4801,6 @@ private func uiLabel(_ text: String, _ size: CGFloat, _ weight: NSFont.Weight = 
     l.font = mono ? monoFont(size, weight) : uiFont(size, weight)
     l.textColor = color
     return l
-}
-
-private func trackedLabel(_ text: String, size: CGFloat, weight: NSFont.Weight,
-                          color: NSColor, tracking: CGFloat) -> NSTextField {
-    let p = NSMutableParagraphStyle()
-    p.lineBreakMode = .byTruncatingTail
-    return NSTextField(labelWithAttributedString: NSAttributedString(string: text, attributes: [
-        .font: uiFont(size, weight), .foregroundColor: color, .kern: tracking, .paragraphStyle: p,
-    ]))
 }
 
 private func sysSymbol(_ name: String, fallback: String, size: CGFloat,
@@ -4716,17 +4858,23 @@ private var reduceMotion: Bool { NSWorkspace.shared.accessibilityDisplayShouldRe
 
 /// Section and hero eyebrows share one style so the hierarchy reads the same everywhere.
 private func eyebrow(_ text: String) -> NSTextField {
-    trackedLabel(text, size: 11, weight: .semibold, color: .secondaryLabelColor, tracking: 0.7)
+    let label: String
+    switch text {
+    case "MLX SERVERS": label = "MLX Servers"
+    case "ON HUGGING FACE": label = "Hugging Face"
+    default: label = text.capitalized
+    }
+    return uiLabel(label, 13, .semibold)
 }
 
 /// Compact recessed button used for every row action, so right edges and widths line up.
 private func rowButton(_ title: String, width: CGFloat = 58) -> ClosureButton {
     let btn = ClosureButton(title: title)
-    btn.bezelStyle = .recessed
+    btn.bezelStyle = .rounded
     btn.controlSize = .small
-    btn.font = uiFont(10.5, .medium)
+    btn.font = uiFont(11, .medium)
     btn.translatesAutoresizingMaskIntoConstraints = false
-    btn.widthAnchor.constraint(equalToConstant: width).isActive = true
+    btn.widthAnchor.constraint(greaterThanOrEqualToConstant: width).isActive = true
     return btn
 }
 
@@ -4854,6 +5002,21 @@ struct FlushPlan {
     }
 }
 
+private struct ModelTitle {
+    let name: String
+    let quant: String?
+
+    init(_ full: String) {
+        if let colon = full.lastIndex(of: ":"), colon != full.startIndex {
+            name = String(full[..<colon])
+            quant = String(full[full.index(after: colon)...])
+        } else {
+            name = full
+            quant = nil
+        }
+    }
+}
+
 private struct ModelRow {
     let dot: NSColor
     var hollow = false                // placeholder rows: ring instead of a filled dot
@@ -4914,6 +5077,24 @@ private class HoverRowView: NSView {
     private var nameLabel: NSTextField?
     private var nameOffset: NSLayoutConstraint?
     private var nameRevealed = false
+    private var hovering = false
+    var emphasis: NSColor? { didSet { updateSurface() } }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        updateSurface()
+    }
+
+    private func updateSurface() {
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            let contrast = NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast
+            let color = emphasis ?? NSColor.labelColor
+            let alpha: CGFloat = emphasis == nil ? 0.045 : 0.09
+            layer?.backgroundColor = color.withAlphaComponent(alpha + (hovering ? 0.045 : 0)).cgColor
+            layer?.borderColor = (emphasis?.withAlphaComponent(0.4) ?? .separatorColor).cgColor
+            layer?.borderWidth = contrast ? 1 : (emphasis == nil ? 0 : 0.5)
+        }
+    }
 
     private final class NameClipView: NSView {
         weak var row: HoverRowView?
@@ -4928,7 +5109,8 @@ private class HoverRowView: NSView {
         super.init(frame: NSRect(x: 0, y: 0, width: 10, height: height))
         wantsLayer = true
         layer?.cornerRadius = 10
-        layer?.backgroundColor = NSColor.textColor.withAlphaComponent(0.03).cgColor
+        layer?.cornerCurve = .continuous
+        updateSurface()
         translatesAutoresizingMaskIntoConstraints = false
         heightConstraint = heightAnchor.constraint(equalToConstant: height)
         heightConstraint.isActive = true
@@ -4943,7 +5125,8 @@ private class HoverRowView: NSView {
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
     /// Slide a name that is wider than its clip so it can be read in full, then slide back.
     private func slideName(reveal: Bool) {
-        guard !reduceMotion, let clip = nameClip, let label = nameLabel, let off = nameOffset else { return }
+        guard let clip = nameClip, let label = nameLabel, let off = nameOffset else { return }
+        if reduceMotion { off.constant = 0; nameRevealed = false; updateClipMask(); return }
         let overflow = label.intrinsicContentSize.width - clip.bounds.width
         guard reveal, overflow > 4 else {
             guard off.constant != 0 else { return }
@@ -5035,10 +5218,10 @@ private class HoverRowView: NSView {
     }
 
     private func applyHover(_ on: Bool) {
-        guard let layer else { return }
+        hovering = on
         CATransaction.begin()
-        CATransaction.setAnimationDuration(0.15)
-        layer.backgroundColor = NSColor.textColor.withAlphaComponent(on ? 0.075 : 0.03).cgColor
+        CATransaction.setAnimationDuration(reduceMotion ? 0 : 0.12)
+        updateSurface()
         CATransaction.commit()
     }
 }
@@ -5108,6 +5291,7 @@ private final class ActivityBarView: NSView {
 
 private final class ModelRowView: HoverRowView {
     private let detailLabel: NSTextField
+    private weak var actionButton: ClosureButton?
     private var activityLabel: NSTextField?
     private var activityBar: ActivityBarView?
 
@@ -5195,6 +5379,8 @@ private final class ModelRowView: HoverRowView {
             btn.isEnabled = a.enabled
             btn.toolTip = a.tooltip
             btn.onAction = a.run
+            btn.setAccessibilityLabel("\(a.title) \(r.name)")
+            actionButton = btn
             row.addView(btn, in: .trailing)
         }
 
@@ -5234,6 +5420,9 @@ private final class ModelRowView: HoverRowView {
     func update(_ r: ModelRow) {
         detailLabel.stringValue = ModelRowView.detailText(r)
         toolTip = r.info
+        actionButton?.onAction = r.action?.run
+        actionButton?.isEnabled = r.action?.enabled ?? false
+        actionButton?.toolTip = r.action?.tooltip
         if let a = r.activity {
             activityLabel?.stringValue = a.text
             activityBar?.setTint(a.tint)
@@ -5317,7 +5506,11 @@ final class PanelContentView: NSView, NSSearchFieldDelegate, NSMenuDelegate {
     }
     private var hfDetailSig = ""
 
-    private var refreshTimer: Timer?
+    private var searchOnline: NSButton!
+    private var errorStrip: NSStackView!
+    private var errorMessage: NSTextField!
+    private var graphCard: NSView!
+    private var pages: [Tab: (scroll: NSScrollView, height: NSLayoutConstraint)] = [:]
     private var rowCache: [String: NSView] = [:]
     private var lastRowSig = ""
 
@@ -5325,14 +5518,19 @@ final class PanelContentView: NSView, NSSearchFieldDelegate, NSMenuDelegate {
     private enum Tab: Int, CaseIterable { case running, library, engines }
     private var tabControl: NSSegmentedControl!
     private var tabStacks: [NSStackView] = []
+    private var previewTab: Tab?
     private var tab: Tab {
         get {
+            if let previewTab { return previewTab }
             let d = UserDefaults.standard
             if let name = d.string(forKey: "panelTabName") { return Tab.allCases.first { "\($0)" == name } ?? .running }
             // before Get moved into Library: 0 Running, 1 Library, 2 Get, 3 Engines
             return [.running, .library, .library, .engines][min(max(d.integer(forKey: "panelTab"), 0), 3)]
         }
-        set { UserDefaults.standard.set("\(newValue)", forKey: "panelTabName") }
+        set {
+            if LibraryStore.readOnly { previewTab = newValue }
+            else { UserDefaults.standard.set("\(newValue)", forKey: "panelTabName") }
+        }
     }
 
     // Recent strip (Running tab)
@@ -5341,6 +5539,7 @@ final class PanelContentView: NSView, NSSearchFieldDelegate, NSMenuDelegate {
 
     // Library tab
     private struct PendingDelete {
+        let token = UUID()
         let key: String
         let ids: [String]
         var busy = false
@@ -5377,35 +5576,86 @@ final class PanelContentView: NSView, NSSearchFieldDelegate, NSMenuDelegate {
         self.appDelegate = appDelegate
         super.init(frame: NSRect(x: 0, y: 0, width: PanelContentView.preferredWidth, height: 600))
         buildUI()
-        refreshTimer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] _ in
-            guard let self else { return }
-            // Memory sampling stays on the app-delegate timer (one sample per 2 s,
-            // a true 5-minute window); this tick only refreshes process state, and
-            // only while the panel is on screen (the delegate keeps a slower cadence).
-            guard let w = self.window, w.isVisible, w.occlusionState.contains(.visible) else { return }
-            self.appDelegate?.refreshOllama()
-            self.appDelegate?.refreshMlx()
-            self.appDelegate?.refreshSplash()
-            if self.tab == .library, let snap = self.model.library, Date().timeIntervalSince(snap.scannedAt) > 60 {
-                self.appDelegate?.rescanLibrary()
-            }
-            if self.tab == .engines { self.refreshEnginesIfStale() }
-            self.rebuild()
-        }
+        NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(displaySettingsChanged),
+            name: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification, object: nil)
         applyTab()
         rebuild()
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+    deinit { NSWorkspace.shared.notificationCenter.removeObserver(self) }
+
+    func refreshVisibleTab() {
+        guard let window, window.isVisible, window.occlusionState.contains(.visible) else { return }
+        if tab == .library, let snap = model.library, Date().timeIntervalSince(snap.scannedAt) > 60 {
+            appDelegate?.rescanLibrary()
+        }
+        if tab == .engines { refreshEnginesIfStale() }
+        rebuild()
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        displaySettingsChanged()
+    }
+
+    @objc private func displaySettingsChanged() {
+        guard tabControl != nil, graphCard != nil, libList != nil, engList != nil else { return }
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            graphCard.layer?.backgroundColor = NSColor.labelColor.withAlphaComponent(0.045).cgColor
+            graphCard.layer?.borderColor = NSColor.separatorColor.cgColor
+            hfCard.layer?.backgroundColor = NSColor.labelColor.withAlphaComponent(0.045).cgColor
+            lastRowSig = ""; libSig = ""; engSig = ""
+            graphView.updateAnimation()
+            rebuild()
+        }
+    }
+
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        if event.modifierFlags.intersection(.deviceIndependentFlagsMask) == .command {
+            switch event.charactersIgnoringModifiers {
+            case "1", "2", "3":
+                if let index = event.charactersIgnoringModifiers.flatMap(Int.init) {
+                    tabControl.selectedSegment = index - 1
+                    tabChanged()
+                    return true
+                }
+            case "f":
+                tabControl.selectedSegment = Tab.library.rawValue
+                tabChanged()
+                libSearch.selectText(nil)
+                return true
+            case "r": refreshNow(); return true
+            default: break
+            }
+        }
+        return super.performKeyEquivalent(with: event)
+    }
+
+    func cancelCurrentAction() -> Bool {
+        if tab == .library, let pending = pendingDelete, !pending.busy {
+            pendingDelete = nil
+        } else if tab == .engines, let pending = pendingEngineRemoval, !pending.busy {
+            pendingEngineRemoval = nil
+        } else if tab == .running, flushConfirming {
+            flushConfirming = false
+        } else if tab == .library, hfExpanded != nil {
+            hfExpanded = nil
+        } else if tab == .library, !libSearch.stringValue.isEmpty {
+            libSearch.stringValue = ""
+            searchHFFromLibrary(now: false)
+        } else { return false }
+        rebuild()
+        return true
+    }
 
     // MARK: build
 
     private func hairline() -> NSView {
-        let v = NSView()
-        v.wantsLayer = true
-        v.layer?.backgroundColor = NSColor.separatorColor.withAlphaComponent(0.6).cgColor
+        let v = NSBox()
+        v.boxType = .separator
         v.translatesAutoresizingMaskIntoConstraints = false
-        v.heightAnchor.constraint(equalToConstant: 0.5).isActive = true
+        v.heightAnchor.constraint(equalToConstant: 1).isActive = true
         return v
     }
 
@@ -5422,8 +5672,10 @@ final class PanelContentView: NSView, NSSearchFieldDelegate, NSMenuDelegate {
 
     /// A compact "+" in a section header: opens that backend's load/start menu.
     private func makeLoadButton() -> ClosureButton {
-        let b = ClosureButton(title: "+")
-        b.bezelStyle = .recessed
+        let b = ClosureButton(title: "")
+        b.image = sysSymbol("plus.circle", fallback: "plus", size: 14, weight: .medium)
+        b.imagePosition = .imageOnly
+        b.isBordered = false
         b.controlSize = .small
         b.font = uiFont(12, .semibold)
         b.contentTintColor = .secondaryLabelColor
@@ -5477,10 +5729,7 @@ final class PanelContentView: NSView, NSSearchFieldDelegate, NSMenuDelegate {
         let chip = hstack()
         chip.alignment = .centerY
         chip.spacing = 5
-        chip.edgeInsets = NSEdgeInsets(top: 3, left: 8, bottom: 3, right: 8)
-        chip.wantsLayer = true
-        chip.layer?.cornerRadius = 9
-        chip.layer?.backgroundColor = NSColor.textColor.withAlphaComponent(0.05).cgColor
+        chip.edgeInsets = NSEdgeInsets(top: 0, left: 2, bottom: 0, right: 2)
         chip.addArrangedSubview(swatch)
         chip.addArrangedSubview(uiLabel(text, 10.5, .medium, .secondaryLabelColor))
         chip.setHuggingPriority(.required, for: .horizontal)
@@ -5526,7 +5775,8 @@ final class PanelContentView: NSView, NSSearchFieldDelegate, NSMenuDelegate {
             root.topAnchor.constraint(equalTo: glass.topAnchor, constant: 16),
             root.leadingAnchor.constraint(equalTo: glass.leadingAnchor, constant: 16),
             root.trailingAnchor.constraint(equalTo: glass.trailingAnchor, constant: -16),
-            root.bottomAnchor.constraint(lessThanOrEqualTo: glass.bottomAnchor, constant: -12),
+            // The measured root drives the window height, not vice versa. Otherwise
+            // AppKit compresses the rows before we can measure their natural height.
         ])
 
         // header — title, refresh (⌘R), more menu (Activity Monitor, Quit)
@@ -5534,14 +5784,13 @@ final class PanelContentView: NSView, NSSearchFieldDelegate, NSMenuDelegate {
         header.spacing = 7
         header.alignment = .centerY
         let icon = NSImageView(image: sysSymbol("memorychip", fallback: "memorychip", size: 13, weight: .medium) ?? NSImage())
-        icon.contentTintColor = .secondaryLabelColor
-        icon.symbolConfiguration = .preferringHierarchical()
+        icon.contentTintColor = .controlAccentColor
         header.addArrangedSubview(icon)
         header.addArrangedSubview(uiLabel("Local AI Manager", 15, .semibold))
         let refresh = ClosureButton(title: "")
-        refresh.bezelStyle = .recessed
-        refresh.controlSize = .small
-        refresh.image = sysSymbol("arrow.clockwise", fallback: "arrow.clockwise.circle", size: 11)
+        refresh.isBordered = false
+        refresh.setAccessibilityLabel("Refresh")
+        refresh.image = sysSymbol("arrow.clockwise", fallback: "arrow.clockwise.circle", size: 13, weight: .medium)
         refresh.imagePosition = .imageOnly
         refresh.toolTip = "Refresh now (⌘R)"
         refresh.keyEquivalent = "r"
@@ -5555,21 +5804,62 @@ final class PanelContentView: NSView, NSSearchFieldDelegate, NSMenuDelegate {
         tabControl = NSSegmentedControl(labels: ["Running", "Library", "Engines"], trackingMode: .selectOne,
                                         target: self, action: #selector(tabChanged))
         tabControl.segmentDistribution = .fillEqually
-        tabControl.controlSize = .small
-        tabControl.font = uiFont(11, .medium)
+        tabControl.controlSize = .regular
+        tabControl.setAccessibilityLabel("Sections")
         tabControl.selectedSegment = tab.rawValue
         tabControl.setToolTip("What's in memory now", forSegment: 0)
         tabControl.setToolTip("Every model on disk — favorites, history, delete — and Hugging Face search", forSegment: 1)
         tabControl.setToolTip("Ollama, Splash, Splish and MLX — versions, updates, install, remove", forSegment: 2)
         addFull(tabControl, to: root, after: 12)
-        for _ in Tab.allCases {
+        errorStrip = hstack()
+        errorStrip.alignment = .centerY
+        errorStrip.spacing = 8
+        errorStrip.isHidden = true
+        let warning = NSImageView(image: sysSymbol("exclamationmark.triangle.fill", fallback: "exclamationmark.circle", size: 13) ?? NSImage())
+        warning.contentTintColor = .systemOrange
+        errorMessage = NSTextField(wrappingLabelWithString: "")
+        errorMessage.font = uiFont(12)
+        errorMessage.preferredMaxLayoutWidth = Self.preferredWidth - 140
+        errorMessage.maximumNumberOfLines = 3
+        errorMessage.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        let dismiss = rowButton("Dismiss")
+        dismiss.onAction = { [weak self] in self?.model.operationError = nil; self?.rebuild() }
+        errorStrip.addView(warning, in: .leading)
+        errorStrip.addView(errorMessage, in: .leading)
+        errorStrip.addView(dismiss, in: .trailing)
+        addFull(errorStrip, to: root, after: 12)
+        for page in Tab.allCases {
             let t = NSStackView()
             t.orientation = .vertical
             t.alignment = .leading
             t.spacing = 8
             t.detachesHiddenViews = true
             tabStacks.append(t)
-            addFull(t, to: root, after: 4)
+            if page == .library {
+                addFull(t, to: root, after: 0)
+            } else {
+                let scroll = NSScrollView()
+                scroll.drawsBackground = false
+                scroll.borderType = .noBorder
+                scroll.hasVerticalScroller = true
+                scroll.autohidesScrollers = true
+                scroll.scrollerStyle = .overlay
+                let doc = FlippedView()
+                doc.translatesAutoresizingMaskIntoConstraints = false
+                scroll.documentView = doc
+                t.translatesAutoresizingMaskIntoConstraints = false
+                doc.addSubview(t)
+                let height = scroll.heightAnchor.constraint(equalToConstant: 320)
+                NSLayoutConstraint.activate([
+                    t.topAnchor.constraint(equalTo: doc.topAnchor), t.bottomAnchor.constraint(equalTo: doc.bottomAnchor),
+                    t.leadingAnchor.constraint(equalTo: doc.leadingAnchor), t.trailingAnchor.constraint(equalTo: doc.trailingAnchor),
+                    doc.widthAnchor.constraint(equalTo: scroll.contentView.widthAnchor),
+                    doc.topAnchor.constraint(equalTo: scroll.contentView.topAnchor),
+                    doc.leadingAnchor.constraint(equalTo: scroll.contentView.leadingAnchor), height,
+                ])
+                pages[page] = (scroll, height)
+                addFull(scroll, to: root, after: 0)
+            }
         }
         let run = tabStacks[0]
 
@@ -5580,7 +5870,9 @@ final class PanelContentView: NSView, NSSearchFieldDelegate, NSMenuDelegate {
         heroLeft.orientation = .vertical
         heroLeft.alignment = .leading
         heroLeft.spacing = 1
-        heroLeft.addArrangedSubview(eyebrow("TOTAL LLM RAM"))
+        let memoryTitle = uiLabel("Model Memory", 13, .semibold)
+        memoryTitle.toolTip = "Estimated memory used by local models. MLX uses weight size when available."
+        heroLeft.addArrangedSubview(memoryTitle)
         let figureRow = hstack()
         figureRow.alignment = .firstBaseline
         figureRow.spacing = 4
@@ -5628,11 +5920,9 @@ final class PanelContentView: NSView, NSSearchFieldDelegate, NSMenuDelegate {
         heroRight.addArrangedSubview(swapChip)
 
         flushButton = ClosureButton(title: "Flush")
-        flushButton.bezelStyle = .inline
-        flushButton.isBordered = false
+        flushButton.bezelStyle = .rounded
         flushButton.controlSize = .small
-        flushButton.font = uiFont(10.5, .medium)
-        flushButton.contentTintColor = .controlAccentColor
+        flushButton.setAccessibilityLabel("Free model memory")
         flushButton.toolTip = "Free model memory — unload Ollama models and stop the servers this panel started"
         flushButton.onAction = { [weak self] in self?.beginFlush() }
         flushButton.isHidden = true
@@ -5644,14 +5934,18 @@ final class PanelContentView: NSView, NSSearchFieldDelegate, NSMenuDelegate {
 
         // graph card (rounded 12, recessed surface + hairline border)
         let card = NSView()
+        graphCard = card
         card.wantsLayer = true
         card.layer?.backgroundColor = NSColor.textColor.withAlphaComponent(0.045).cgColor
         card.layer?.cornerRadius = 12
         card.layer?.borderWidth = 0.5
         card.layer?.borderColor = NSColor.textColor.withAlphaComponent(0.09).cgColor
-        card.toolTip = "Last 5 minutes · Solid: RAM used (app + wired + compressed) · Dashed: LLM share"
+        card.toolTip = "Last 5 minutes · Solid: RAM used · Dashed: model memory estimate"
         graphView = PressureGraphView()
         graphView.model = model
+        graphView.setAccessibilityElement(true)
+        graphView.setAccessibilityRole(.image)
+        graphView.setAccessibilityLabel("Memory use over the last five minutes")
         graphView.translatesAutoresizingMaskIntoConstraints = false
         card.addSubview(graphView)
         NSLayoutConstraint.activate([
@@ -5676,13 +5970,12 @@ final class PanelContentView: NSView, NSSearchFieldDelegate, NSMenuDelegate {
         }
         let legend = hstack()
         legend.spacing = 8
-        legend.setHuggingPriority(.required, for: .horizontal)
         legend.addArrangedSubview(makeLegendChip(swatch: usedSwatch, text: "RAM used"))
-        legend.addArrangedSubview(makeLegendChip(swatch: llmSwatch, text: "LLM share"))
-        run.addArrangedSubview(legend)
-        run.setCustomSpacing(6, after: legend)
+        legend.addArrangedSubview(makeLegendChip(swatch: llmSwatch, text: "Model memory"))
+        legend.addView(uiLabel("Last 5 minutes", 11, .regular, .secondaryLabelColor), in: .trailing)
+        addFull(legend, to: run, after: 6)
 
-        statsLabel = uiLabel(" ", 10.5, .regular, .secondaryLabelColor, mono: true)
+        statsLabel = uiLabel(" ", 11, .regular, .secondaryLabelColor, mono: true)
         statsLabel.lineBreakMode = .byTruncatingTail
         statsLabel.maximumNumberOfLines = 1
         addFull(statsLabel, to: run, after: 10)
@@ -5703,8 +5996,7 @@ final class PanelContentView: NSView, NSSearchFieldDelegate, NSMenuDelegate {
         recentSection.orientation = .vertical
         recentSection.alignment = .leading
         recentSection.spacing = 6
-        let (recentHeader, recentMeta) = makeSectionHeader("RECENT")
-        recentMeta.stringValue = "favorites · last used"
+        let (recentHeader, _) = makeSectionHeader("QUICK LOAD")
         addFull(recentSection, to: run, after: 10)
         addFull(hairline(), to: recentSection, after: 10)
         addFull(recentHeader, to: recentSection, after: 6)
@@ -5716,6 +6008,7 @@ final class PanelContentView: NSView, NSSearchFieldDelegate, NSMenuDelegate {
             let line = hairline()
             addFull(line, to: run, after: 10)
             let plus = makeLoadButton()
+            plus.setAccessibilityLabel("Load a model in \(title == "MLX SERVERS" ? "MLX" : title.capitalized)")
             let (header, meta) = makeSectionHeader(title, accessory: plus)
             addFull(header, to: run, after: 6)
             let rows = makeRowStack()
@@ -5731,22 +6024,6 @@ final class PanelContentView: NSView, NSSearchFieldDelegate, NSMenuDelegate {
         buildHFViews()
         buildLibrary(in: tabStacks[Tab.library.rawValue])
         buildEngines(in: tabStacks[Tab.engines.rawValue])
-
-        // footer — keyboard hint
-        addFull(hairline(), to: root, after: 8)
-        let hint = NSTextField(labelWithAttributedString: NSAttributedString(
-            string: "⌘R  Refresh · Updates every 2 s", attributes: [
-                .font: uiFont(10),
-                .foregroundColor: NSColor.tertiaryLabelColor,
-                .kern: 0.3,
-                .paragraphStyle: {
-                    let p = NSMutableParagraphStyle()
-                    p.alignment = .center
-                    return p
-                }(),
-            ]))
-        root.addArrangedSubview(hint)
-        hint.widthAnchor.constraint(equalTo: root.widthAnchor).isActive = true
     }
 
     private func makeMoreMenu() -> NSView {
@@ -5775,7 +6052,8 @@ final class PanelContentView: NSView, NSSearchFieldDelegate, NSMenuDelegate {
         let quit = NSMenuItem(title: "Quit Local AI Manager", action: #selector(menuQuit), keyEquivalent: "q")
         quit.target = self
         more.menu?.addItem(quit)
-        more.toolTip = "More"
+        more.toolTip = "More Options"
+        more.setAccessibilityLabel("More Options")
         return more
     }
 
@@ -5815,6 +6093,8 @@ final class PanelContentView: NSView, NSSearchFieldDelegate, NSMenuDelegate {
 
     private func refreshNow() {
         appDelegate?.refreshAll()
+        if tab == .library { appDelegate?.rescanLibrary() }
+        if tab == .engines { appDelegate?.rescanEngines() }
         rebuild()
     }
 
@@ -5844,6 +6124,7 @@ final class PanelContentView: NSView, NSSearchFieldDelegate, NSMenuDelegate {
     /// the Library list, so the quant selection survives list rebuilds.
     private func buildHFViews() {
         hfQuantPopup = NSPopUpButton()
+        hfQuantPopup.setAccessibilityLabel("Quantization")
         hfQuantPopup.controlSize = .small
         hfQuantPopup.font = monoFont(11)
         hfQuantPopup.target = self
@@ -5928,14 +6209,17 @@ final class PanelContentView: NSView, NSSearchFieldDelegate, NSMenuDelegate {
     private func searchHFFromLibrary(now: Bool) {
         hfDebounce?.invalidate()
         let q = libSearch.stringValue.trimmingCharacters(in: .whitespaces)
-        if q.isEmpty {
+        if q.isEmpty || searchOnline.state != .on || libFilter.selectedSegment != 0 || (!now && q.count < 3) {
             hfExpanded = nil
             if !model.hfQuery.isEmpty || model.hfSearching || !model.hfResults.isEmpty { appDelegate?.searchHF("", recentOnly: hfRecentOnly) }
             return
         }
-        guard now || q.count >= 3 else { return }
+        if model.hfSearching || (!model.hfQuery.isEmpty && model.hfQuery != q) {
+            appDelegate?.searchHF("", recentOnly: hfRecentOnly)
+        }
         let run = { [weak self] in
-            guard let self else { return }
+            guard let self, self.searchOnline.state == .on, self.libFilter.selectedSegment == 0,
+                  self.libSearch.stringValue.trimmingCharacters(in: .whitespaces) == q else { return }
             // already answered (and not failed): nothing to do
             if q == self.model.hfQuery, !self.model.hfSearching, self.model.hfError == nil, self.hfSearchedRecent == self.hfRecentOnly { return }
             self.hfSearchedRecent = self.hfRecentOnly
@@ -6013,11 +6297,15 @@ final class PanelContentView: NSView, NSSearchFieldDelegate, NSMenuDelegate {
             h.leadingAnchor.constraint(equalTo: row.leadingAnchor),
             h.trailingAnchor.constraint(equalTo: row.trailingAnchor),
         ])
-        let chevron = NSImageView(image: sysSymbol(expanded ? "chevron.down" : "chevron.right", fallback: "chevron.right", size: 9, weight: .semibold) ?? NSImage())
-        chevron.contentTintColor = .tertiaryLabelColor
-        chevron.translatesAutoresizingMaskIntoConstraints = false
-        chevron.widthAnchor.constraint(equalToConstant: 12).isActive = true
-        h.addView(chevron, in: .leading)
+        let disclosure = ClosureButton(title: "")
+        disclosure.image = sysSymbol(expanded ? "chevron.down" : "chevron.right", fallback: "chevron.right", size: 10, weight: .semibold)
+        disclosure.imagePosition = .imageOnly
+        disclosure.isBordered = false
+        disclosure.setAccessibilityLabel("\(expanded ? "Collapse" : "Show downloads for") \(r.id)")
+        disclosure.onAction = { [weak self] in self?.toggleHFResult(r) }
+        disclosure.translatesAutoresizingMaskIntoConstraints = false
+        disclosure.widthAnchor.constraint(equalToConstant: 16).isActive = true
+        h.addView(disclosure, in: .leading)
 
         // Preserve the complete repo ID; only its clip narrows alongside the fixed metadata.
         let badge = uiLabel(r.format.rawValue, 8.5, .bold, .secondaryLabelColor, mono: true)
@@ -6026,7 +6314,7 @@ final class PanelContentView: NSView, NSSearchFieldDelegate, NSMenuDelegate {
         let detail = uiLabel("\(AppDelegate.formatCount(r.downloads)) ↓\(age)", 10.5, .regular, .secondaryLabelColor, mono: true)
         let parts = r.id.split(separator: "/", maxSplits: 1).map(String.init)
         let nameAttrs: [NSAttributedString.Key: Any] = [.font: uiFont(12.5), .foregroundColor: NSColor.labelColor]
-        let orgAttrs: [NSAttributedString.Key: Any] = [.font: uiFont(12), .foregroundColor: NSColor.tertiaryLabelColor]
+        let orgAttrs: [NSAttributedString.Key: Any] = [.font: uiFont(12), .foregroundColor: NSColor.secondaryLabelColor]
         let repoName = parts.last ?? r.id
         let org = parts.count == 2 ? parts[0] + "/" : ""
         let middle = NSMutableParagraphStyle()
@@ -6059,7 +6347,7 @@ final class PanelContentView: NSView, NSSearchFieldDelegate, NSMenuDelegate {
         h.addView(detail, in: .trailing)
 
         let click = ClosureClickGesture { [weak self] in self?.toggleHFResult(r) }
-        row.addGestureRecognizer(click)
+        name.addGestureRecognizer(click)
         return row
     }
 
@@ -6108,17 +6396,17 @@ final class PanelContentView: NSView, NSSearchFieldDelegate, NSMenuDelegate {
             let budget = model.totalGB * 0.75
             var color = NSColor.secondaryLabelColor
             if q.sizeGB > budget {
-                parts.append(String(format: "too large for %.0f GB", model.totalGB))
+                parts.append("above memory budget")
                 color = .systemOrange
             } else if q.sizeGB + model.llmGB > budget {
                 parts.append("eject others first")
                 color = .systemOrange
             } else {
-                parts.append("fits")
+                parts.append("weights fit")
             }
             hfInfoLabel.stringValue = parts.joined(separator: " · ")
             hfInfoLabel.textColor = color
-            hfInfoLabel.toolTip = String(format: "%@:%@ · %.1f GB weights\nBudget ≈ %.0f GB (75%% of RAM); LLMs now hold %.1f GB",
+            hfInfoLabel.toolTip = String(format: "%@:%@ · %.1f GB weights\nBudget ≈ %.0f GB (75%% of RAM); models use %.1f GB. Context and runtime memory are additional.",
                                          detail.id, q.tag, q.sizeGB, budget, model.llmGB)
 
             let isMlx = detail.format == .mlx
@@ -6126,18 +6414,18 @@ final class PanelContentView: NSView, NSSearchFieldDelegate, NSMenuDelegate {
             hfSplashButton.isHidden = isMlx
             hfMlxButton.isHidden = !isMlx
             let server = isMlx ? appDelegate?.mlxServer(for: detail.architecture, vision: detail.vision) : nil
-            hfMlxButton.isEnabled = server != nil && !jobActive
+            hfMlxButton.isEnabled = server != nil && !jobActive && model.startBlocker(.mlx) == nil && appDelegate?.hasMlxEnv == true
             hfMlxButton.toolTip = server == nil
                 ? "The MLX venv can't run model type \(detail.architecture ?? "?") — update mlx-lm / mlx-vlm"
                 : "Download \(detail.id) (\(String(format: "%.1f GB", q.sizeGB))) and serve it with \(server!) on :\(AppDelegate.panelMlxPort) — replaces the model running there"
 
-            hfOllamaButton.isEnabled = model.ollamaUp && !jobActive
+            hfOllamaButton.isEnabled = model.ollamaUp && !jobActive && model.startBlocker(.ollama) == nil
             hfOllamaButton.toolTip = model.ollamaUp
                 ? "Download hf.co/\(detail.id):\(q.tag) into Ollama, then load it"
                 : "Ollama isn't running"
             let arch = detail.architecture
             let splashOK = arch.flatMap { appDelegate?.splashArchitectures?.contains($0) } ?? true
-            hfSplashButton.isEnabled = splashOK && !jobActive
+            hfSplashButton.isEnabled = splashOK && !jobActive && model.startBlocker(.splash) == nil && hasSplash
             hfSplashButton.toolTip = !splashOK
                 ? "The selected engine doesn't support architecture \(arch ?? "?")"
                 : "Serve \(detail.id):\(q.tag) on :\(AppDelegate.panelSplashPort) — replaces the model running there"
@@ -6181,6 +6469,12 @@ final class PanelContentView: NSView, NSSearchFieldDelegate, NSMenuDelegate {
     }
 
     func rebuild() {
+        let issue = model.operationError
+        if errorMessage.stringValue != (issue ?? "") {
+            errorMessage.stringValue = issue ?? ""
+            errorMessage.toolTip = issue
+        }
+        errorStrip.isHidden = issue == nil
         heroValueLabel.stringValue = String(format: "%.1f", model.llmGB)
 
         let pc = model.pressureColor
@@ -6205,6 +6499,7 @@ final class PanelContentView: NSView, NSSearchFieldDelegate, NSMenuDelegate {
         statsLabel.toolTip = String(
             format: "Used %.1f · Wired %.1f · Compressed %.1f · Free %.1f · Swap %.1f GB — LLM %.1f GB",
             used, model.wiredGB, model.compressedGB, model.freeGB, model.swapGB, model.llmGB)
+        graphView.setAccessibilityValue(statsLabel.toolTip ?? "")
 
         // section metas — one vocabulary for all backends
         if model.ollamaUp {
@@ -6235,6 +6530,9 @@ final class PanelContentView: NSView, NSSearchFieldDelegate, NSMenuDelegate {
         splashLoad = splashLoadChoices()
         applyLoadMenu(ollamaLoad, to: ollamaLoadButton)
         applyLoadMenu(mlxLoad, to: mlxLoadButton)
+        ollamaLoadButton.isEnabled = model.startBlocker(.ollama) == nil
+        mlxLoadButton.isEnabled = model.startBlocker(.mlx) == nil
+        splashLoadButton.isEnabled = model.startBlocker(.splash) == nil
         applyLoadMenu(splashLoad, to: splashLoadButton)
         let ollamaSpecs = buildOllamaSpecs()
         let mlxSpecs = buildMlxServerSpecs()
@@ -6290,7 +6588,10 @@ final class PanelContentView: NSView, NSSearchFieldDelegate, NSMenuDelegate {
     }
 
     private func applyTab() {
-        for (i, stack) in tabStacks.enumerated() { stack.isHidden = i != tab.rawValue }
+        for page in Tab.allCases {
+            if let container = pages[page] { container.scroll.isHidden = page != tab }
+            else { tabStacks[page.rawValue].isHidden = page != tab }
+        }
         if tabControl.selectedSegment != tab.rawValue { tabControl.selectedSegment = tab.rawValue }
         graphView.updateAnimation()
         if tab == .library { libSig = "" }
@@ -6333,12 +6634,23 @@ final class PanelContentView: NSView, NSSearchFieldDelegate, NSMenuDelegate {
         switch inst.backend {
         case .ollama: return "Ollama"
         case .mlx: return "MLX :\(AppDelegate.panelMlxPort)"
-        case .splash: return "Splash"
+        case .splash: return inst.place
         case .hf: return "Splash (from HF cache)"
         }
     }
 
     // MARK: recent
+    private var hasSplash: Bool {
+        AppDelegate.splishRoot != nil || FileManager.default.isExecutableFile(atPath: AppDelegate.splashCLI)
+    }
+
+    private func canLoad(_ instance: LibraryInstance) -> Bool {
+        switch instance.backend {
+        case .ollama: return model.ollamaUp && !model.pendingLoads.contains(instance.ref) && model.startBlocker(.ollama) == nil
+        case .mlx: return appDelegate?.hasMlxEnv == true && model.startBlocker(.mlx) == nil
+        case .splash, .hf: return hasSplash && model.startBlocker(.splash) == nil
+        }
+    }
 
     private func buildRecentSpecs() -> [RowSpec] {
         guard let app = appDelegate else { return [] }
@@ -6348,7 +6660,7 @@ final class PanelContentView: NSView, NSSearchFieldDelegate, NSMenuDelegate {
             return RowSpec(key: "recent:\(it.key)", kind: .model(ModelRow(
                 dot: it.favorite ? .systemYellow : .tertiaryLabelColor, hollow: !it.favorite,
                 name: it.name, detail: detail,
-                action: RowAction(title: "Load", tooltip: "Load in \(PanelContentView.loadTitle(inst))",
+                action: RowAction(title: "Load", enabled: canLoad(inst), tooltip: "Load in \(PanelContentView.loadTitle(inst))",
                                   run: { [weak app] in app?.loadInstance(inst) }),
                 info: "\(it.name)\n\(inst.place): \(inst.ref)" + (it.favorite ? "\n★ Favorite" : ""))))
         }
@@ -6387,8 +6699,8 @@ final class PanelContentView: NSView, NSSearchFieldDelegate, NSMenuDelegate {
         engChoiceRow = choiceRow
         addFull(choiceRow, to: eng, after: 8)
 
-        let note = uiLabel("Removing moves program folders to the Trash. Model files stay; prepared weights go only when no other engine uses them.",
-                           10, .regular, .tertiaryLabelColor)
+        let note = uiLabel("Removing an engine keeps your downloaded models. Review the files and background servers before confirming.",
+                           11, .regular, .secondaryLabelColor)
         note.lineBreakMode = .byWordWrapping
         note.maximumNumberOfLines = 3
         note.preferredMaxLayoutWidth = 360
@@ -6447,7 +6759,7 @@ final class PanelContentView: NSView, NSSearchFieldDelegate, NSMenuDelegate {
         let k = st.kind
         let job = model.engineJobs[k]
         let use = app.engineUse(k)
-        let row = HoverRowView(height: 46)
+        let row = HoverRowView(height: 54)
         let h = hstack()
         h.alignment = .centerY
         h.spacing = 8
@@ -6469,7 +6781,7 @@ final class PanelContentView: NSView, NSSearchFieldDelegate, NSMenuDelegate {
             dot.layer?.backgroundColor = (use.running ? NSColor.systemGreen : NSColor.tertiaryLabelColor).cgColor
         } else {
             dot.layer?.borderWidth = 1
-            dot.layer?.borderColor = NSColor.tertiaryLabelColor.cgColor
+            dot.layer?.borderColor = NSColor.secondaryLabelColor.cgColor
         }
         dot.translatesAutoresizingMaskIntoConstraints = false
         NSLayoutConstraint.activate([dot.widthAnchor.constraint(equalToConstant: 7), dot.heightAnchor.constraint(equalToConstant: 7)])
@@ -6519,7 +6831,7 @@ final class PanelContentView: NSView, NSSearchFieldDelegate, NSMenuDelegate {
             detail = job.step
         } else if !st.installed {
             detail = k.blurb
-            color = .tertiaryLabelColor
+            color = .secondaryLabelColor
         } else {
             var parts = [st.root.map(EngineScanner.tilde) ?? "?"]
             if st.bytes > 0 { parts.append(PanelContentView.formatBytes(st.bytes)) }
@@ -6579,6 +6891,7 @@ final class PanelContentView: NSView, NSSearchFieldDelegate, NSMenuDelegate {
         more.controlSize = .small
         (more.cell as? NSPopUpButtonCell)?.arrowPosition = .noArrow
         more.menu = engineMenu(st)
+        more.setAccessibilityLabel("Options for \(k.rawValue)")
         more.toolTip = "Reveal, release notes, log, remove"
         more.translatesAutoresizingMaskIntoConstraints = false
         more.widthAnchor.constraint(equalToConstant: 26).isActive = true
@@ -6651,9 +6964,7 @@ final class PanelContentView: NSView, NSSearchFieldDelegate, NSMenuDelegate {
         let fmt = PanelContentView.formatBytes
         let blocker = app.engineBlocker(k, removing: true)
         let row = HoverRowView(height: 70)
-        row.layer?.backgroundColor = NSColor.systemRed.withAlphaComponent(0.09).cgColor
-        row.layer?.borderWidth = 0.5
-        row.layer?.borderColor = NSColor.systemRed.withAlphaComponent(0.35).cgColor
+        row.emphasis = .systemRed
 
         var lines: [String] = []
         var tip: [String] = []
@@ -6760,17 +7071,27 @@ final class PanelContentView: NSView, NSSearchFieldDelegate, NSMenuDelegate {
     private func buildLibrary(in lib: NSStackView) {
         libDiskLabel = uiLabel("Scanning…", 10.5, .regular, .secondaryLabelColor, mono: true)
         libDiskLabel.lineBreakMode = .byTruncatingTail
-        addFull(libDiskLabel, to: lib, after: 2)
+        searchOnline = NSButton(checkboxWithTitle: "Hugging Face", target: self, action: #selector(searchScopeChanged))
+        searchOnline.controlSize = .small
+        searchOnline.state = UserDefaults.standard.bool(forKey: "localSearchOnly") ? .off : .on
+        searchOnline.toolTip = "Include Hugging Face results when searching All. Turn off to keep searches on this Mac."
+        searchOnline.setContentHuggingPriority(.required, for: .horizontal)
+        libDiskLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        let summary = hstack()
+        summary.alignment = .centerY
+        summary.addView(libDiskLabel, in: .leading)
+        summary.addView(searchOnline, in: .trailing)
+        addFull(summary, to: lib, after: 4)
         libDupLabel = uiLabel("", 10.5, .regular, .systemOrange)
         libDupLabel.lineBreakMode = .byTruncatingTail
         addFull(libDupLabel, to: lib, after: 10)
         addFull(hfJobRow, to: lib, after: 8)
 
         libSearch = NSSearchField()
-        libSearch.controlSize = .small
-        libSearch.font = uiFont(12)
-        libSearch.placeholderString = "Search your models and Hugging Face"
-        libSearch.toolTip = "Filters your models as you type; after a pause (or Return) also searches Hugging Face for GGUF and MLX models"
+        libSearch.controlSize = .regular
+        libSearch.setAccessibilityLabel("Search models")
+        libSearch.placeholderString = searchOnline.state == .on ? "Search models and Hugging Face" : "Search this Mac"
+        libSearch.toolTip = "Find a model (⌘F)"
         libSearch.delegate = self
         libSearch.sendsWholeSearchString = true      // the action fires on Return and on clear
         libSearch.target = self
@@ -6821,7 +7142,16 @@ final class PanelContentView: NSView, NSSearchFieldDelegate, NSMenuDelegate {
         addFull(libScroll, to: lib, after: 4)
     }
 
+    @objc private func searchScopeChanged() {
+        if !LibraryStore.readOnly { UserDefaults.standard.set(searchOnline.state != .on, forKey: "localSearchOnly") }
+        libFilterChanged()
+    }
+
     @objc private func libFilterChanged() {
+        searchOnline.isEnabled = libFilter.selectedSegment == 0
+        libSearch.placeholderString = searchOnline.state == .on && searchOnline.isEnabled ? "Search models and Hugging Face" : "Search this Mac"
+        searchHFFromLibrary(now: false)
+        libScroll.contentView.scroll(to: .zero)
         libSig = ""
         updateLibrary()
         fitHeight()
@@ -6829,6 +7159,7 @@ final class PanelContentView: NSView, NSSearchFieldDelegate, NSMenuDelegate {
 
     func controlTextDidChange(_ obj: Notification) {
         guard (obj.object as? NSSearchField) === libSearch else { return }
+        libScroll.contentView.scroll(to: .zero)
         updateLibrary()
         fitHeight()
         searchHFFromLibrary(now: false)
@@ -6880,6 +7211,8 @@ final class PanelContentView: NSView, NSSearchFieldDelegate, NSMenuDelegate {
         let rest = mode == 0 ? shown.filter { stats($0)?.favorite != true } : shown
 
         var sig = "\(mode)|\(query)|\(snap.scannedAt.timeIntervalSince1970)|"
+        sig += "\(model.deleting)|\(model.ollamaUp)|\(model.pendingLoads.sorted())|\(model.activeJob?.id.uuidString ?? "")|\(model.pendingSplashStart ?? "")|"
+        for kind in EngineKind.allCases { sig += "\(model.engineJobs[kind]?.failed.description ?? "-")|" }
         for m in favs + rest {
             let st = stats(m)
             sig += "\(m.key):\(st?.favorite == true):\(live.contains(m.key)):\(st?.lastUsed.map { PanelContentView.ago($0) } ?? "-"):\(st?.contextWindowTokens ?? 0);"
@@ -6896,7 +7229,7 @@ final class PanelContentView: NSView, NSSearchFieldDelegate, NSMenuDelegate {
             hfExpanded = first.id
             app.fetchHFDetail(first.id, format: first.format)
         }
-        let showHF = mode == 0 && !query.isEmpty && (model.hfSearching || !results.isEmpty || model.hfError != nil)
+        let showHF = mode == 0 && searchOnline.state == .on && !query.isEmpty && (model.hfSearching || (model.hfQuery.lowercased() == query && (!results.isEmpty || model.hfError != nil)))
         let have = diskIDs
         if showHF {
             sig += "|hf:\(model.hfSearching):\(model.hfError ?? ""):\(model.hfQuery):\(hfExpanded ?? ""):\(hfRecentOnly):\(have.count):"
@@ -6929,7 +7262,7 @@ final class PanelContentView: NSView, NSSearchFieldDelegate, NSMenuDelegate {
         if !favs.isEmpty {
             header("FAVORITES")
             favs.forEach(row)
-            if !rest.isEmpty { header("ALL MODELS") }
+            if !rest.isEmpty { header("OTHER MODELS") }
         }
         rest.forEach(row)
 
@@ -6962,30 +7295,11 @@ final class PanelContentView: NSView, NSSearchFieldDelegate, NSMenuDelegate {
         libScrollHeight.constant = min(ceil(libList.fittingSize.height), 480)
     }
 
-    private func badge(_ b: Backend) -> NSView {
-        let box = NSView()
-        box.wantsLayer = true
-        box.layer?.cornerRadius = 3.5
-        box.layer?.backgroundColor = NSColor.textColor.withAlphaComponent(0.08).cgColor
-        box.toolTip = b.title
-        box.translatesAutoresizingMaskIntoConstraints = false
-        let l = uiLabel(b.badge, 9, .bold, .secondaryLabelColor, mono: true)
-        l.translatesAutoresizingMaskIntoConstraints = false
-        box.addSubview(l)
-        NSLayoutConstraint.activate([
-            box.widthAnchor.constraint(equalToConstant: 15),
-            box.heightAnchor.constraint(equalToConstant: 15),
-            l.centerXAnchor.constraint(equalTo: box.centerXAnchor),
-            l.centerYAnchor.constraint(equalTo: box.centerYAnchor),
-        ])
-        return box
-    }
-
     private func makeLibraryRow(_ m: LibraryModel, live: Bool) -> NSView {
         guard let app = appDelegate else { return NSView() }
         let st = app.store.stats(m.key)
         let fav = st?.favorite == true
-        let row = HoverRowView()
+        let row = HoverRowView(height: 52)
         let h = hstack()
         h.alignment = .centerY
         h.spacing = 6
@@ -7006,16 +7320,14 @@ final class PanelContentView: NSView, NSSearchFieldDelegate, NSMenuDelegate {
         star.image = sysSymbol(fav ? "star.fill" : "star", fallback: "star", size: 12, weight: .medium)
         star.contentTintColor = fav ? .systemYellow : .tertiaryLabelColor
         star.toolTip = fav ? "Remove from favorites" : "Add to favorites"
+        star.setAccessibilityLabel("\(fav ? "Unfavorite" : "Favorite") \(m.name)")
         star.onAction = { [weak app] in app?.toggleFavorite(key: m.key, name: m.name) }
         star.translatesAutoresizingMaskIntoConstraints = false
         star.widthAnchor.constraint(equalToConstant: 18).isActive = true
         h.addView(star, in: .leading)
 
-        let middle = NSMutableParagraphStyle()
-        middle.lineBreakMode = .byClipping
-        let name = NSTextField(labelWithAttributedString: NSAttributedString(string: m.name, attributes: [
-            .font: uiFont(12.5), .foregroundColor: NSColor.labelColor, .paragraphStyle: middle,
-        ]))
+        let variant = ModelTitle(m.name)
+        let name = uiLabel(variant.name, 13, .medium)
         var tip = [m.name] + m.instances.map { "\($0.place): \($0.ref)" }
         if let st, st.loadCount > 0 || st.secondsLoaded > 0 {
             tip.append(String(format: "Loaded %d× · %.1f h in memory · peak %.1f GB", st.loadCount, st.secondsLoaded / 3600, st.peakGB))
@@ -7023,31 +7335,50 @@ final class PanelContentView: NSView, NSSearchFieldDelegate, NSMenuDelegate {
         if let used = st?.lastUsed { tip.append("Last used \(PanelContentView.ago(used)) ago") }
         else { tip.append("Not used since tracking started") }
         name.toolTip = tip.joined(separator: "\n")
-        h.addView(row.makeNameClip(name), in: .leading)
-
-        if live {
-            let dot = NSView()
-            dot.wantsLayer = true
-            dot.layer?.cornerRadius = 3
-            dot.layer?.backgroundColor = NSColor.systemGreen.cgColor
-            dot.toolTip = "In memory now"
-            dot.translatesAutoresizingMaskIntoConstraints = false
-            NSLayoutConstraint.activate([dot.widthAnchor.constraint(equalToConstant: 6), dot.heightAnchor.constraint(equalToConstant: 6)])
-            h.addView(dot, in: .leading)
-        }
-        var seen = Set<Backend>()
-        for i in m.instances where seen.insert(i.backend).inserted { h.addView(badge(i.backend), in: .leading) }
+        name.lineBreakMode = .byTruncatingMiddle
+        name.alignment = .left
+        name.maximumNumberOfLines = 1
+        name.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        let sources = m.instances.map(\.place).reduce(into: [String]()) { if !$0.contains($1) { $0.append($1) } }
+        let subtitle = ([variant.quant] + [sources.joined(separator: ", "), m.repo?.split(separator: "/").first.map(String.init)])
+            .compactMap { $0 }.joined(separator: " · ")
+        let metadata = uiLabel(subtitle, 11, .regular, .secondaryLabelColor)
+        metadata.alignment = .left
+        metadata.lineBreakMode = .byTruncatingTail
+        metadata.maximumNumberOfLines = 1
+        metadata.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        let identity = NSStackView(views: [name, metadata])
+        identity.orientation = .vertical
+        identity.alignment = .leading
+        name.widthAnchor.constraint(lessThanOrEqualTo: identity.widthAnchor).isActive = true
+        metadata.widthAnchor.constraint(lessThanOrEqualTo: identity.widthAnchor).isActive = true
+        identity.spacing = 2
+        identity.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        identity.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        h.addView(identity, in: .leading)
         if let d = model.library?.duplicates.first(where: { $0.key == m.key }) {
             let twice = uiLabel("2×", 9.5, .bold, .systemOrange, mono: true)
             twice.toolTip = "Stored twice — \(PanelContentView.formatBytes(d.bytes)) extra\n\(d.advice)"
             h.addView(twice, in: .leading)
         }
 
-        let used = st?.lastUsed.map { PanelContentView.ago($0) } ?? "—"
-        let detail = uiLabel("\(PanelContentView.formatBytes(m.sizeBytes)) · \(used)", 10.5, .regular, .secondaryLabelColor, mono: true)
+        let detail = uiLabel(PanelContentView.formatBytes(m.sizeBytes), 11, .regular, .secondaryLabelColor, mono: true)
         detail.setContentHuggingPriority(.required, for: .horizontal)
         detail.setContentCompressionResistancePriority(.required, for: .horizontal)
         h.addView(detail, in: .trailing)
+        if live {
+            let status = uiLabel("In Use", 11, .medium, .secondaryLabelColor)
+            status.alignment = .center
+            status.widthAnchor.constraint(equalToConstant: 58).isActive = true
+            h.addView(status, in: .trailing)
+        } else if let instance = m.instances.first(where: { canLoad($0) }) {
+            let preferred = app.preferredInstance(m).flatMap { canLoad($0) ? $0 : nil } ?? instance
+            let load = rowButton("Load")
+            load.toolTip = "Load in \(Self.loadTitle(preferred))"
+            load.setAccessibilityLabel("Load \(m.name) in \(preferred.place)")
+            load.onAction = { [weak app] in app?.loadInstance(preferred) }
+            h.addView(load, in: .trailing)
+        }
 
         let more = NSPopUpButton(frame: .zero, pullsDown: true)
         more.isBordered = false
@@ -7055,6 +7386,7 @@ final class PanelContentView: NSView, NSSearchFieldDelegate, NSMenuDelegate {
         (more.cell as? NSPopUpButtonCell)?.arrowPosition = .noArrow
         more.menu = libraryMenu(m, live: live)
         more.toolTip = "Load, reveal, copy, delete"
+        more.setAccessibilityLabel("Options for \(m.name)")
         more.translatesAutoresizingMaskIntoConstraints = false
         more.widthAnchor.constraint(equalToConstant: 26).isActive = true
         h.addView(more, in: .trailing)
@@ -7161,7 +7493,7 @@ final class PanelContentView: NSView, NSSearchFieldDelegate, NSMenuDelegate {
         }
 
         for i in m.instances {
-            menu.addItem(menuItem("Load in \(label(i))", enabled: !live) { [weak app] in app?.loadInstance(i) })
+            menu.addItem(menuItem("Load in \(label(i))", enabled: !live && canLoad(i)) { [weak app] in app?.loadInstance(i) })
         }
         menu.addItem(contextWindowMenu(m))
         menu.addItem(.separator())
@@ -7204,6 +7536,7 @@ final class PanelContentView: NSView, NSSearchFieldDelegate, NSMenuDelegate {
     }
 
     private func askDelete(_ m: LibraryModel, _ targets: [LibraryInstance]) {
+        guard pendingDelete?.busy != true, !model.deleting else { return }
         pendingDelete = PendingDelete(key: m.key, ids: targets.map(\.id))
         libSig = ""
         updateLibrary()
@@ -7218,15 +7551,13 @@ final class PanelContentView: NSView, NSSearchFieldDelegate, NSMenuDelegate {
         let blocker = targets.compactMap { app.deleteBlocker($0) }.first
         let everywhere = targets.count == m.instances.count && m.instances.count > 1
 
-        let row = HoverRowView(height: 56)
-        row.layer?.backgroundColor = NSColor.systemRed.withAlphaComponent(0.09).cgColor
-        row.layer?.borderWidth = 0.5
-        row.layer?.borderColor = NSColor.systemRed.withAlphaComponent(0.35).cgColor
+        let row = HoverRowView(height: 74)
+        row.emphasis = .systemRed
 
         let what = everywhere ? "Delete everywhere"
             : "Delete from \(targets.first?.place ?? "?")"
-        let title = uiLabel("\(what) — frees \(PanelContentView.formatBytes(freed))", 12, .semibold)
-        title.lineBreakMode = .byTruncatingTail
+        let title = uiLabel(m.name, 13, .semibold)
+        title.lineBreakMode = .byTruncatingMiddle
         title.toolTip = m.name + "\n" + targets.map { "\($0.place): \($0.ref)" }.joined(separator: "\n")
 
         var note: String
@@ -7254,7 +7585,10 @@ final class PanelContentView: NSView, NSSearchFieldDelegate, NSMenuDelegate {
         noteLabel.lineBreakMode = .byTruncatingTail
         noteLabel.toolTip = note
 
-        let text = NSStackView(views: [title, noteLabel])
+        let scope = uiLabel("\(what) · About \(PanelContentView.formatBytes(freed))", 11, .medium)
+        scope.lineBreakMode = .byTruncatingTail
+        scope.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        let text = NSStackView(views: [title, scope, noteLabel])
         text.orientation = .vertical
         text.alignment = .leading
         text.spacing = 2
@@ -7271,14 +7605,15 @@ final class PanelContentView: NSView, NSSearchFieldDelegate, NSMenuDelegate {
         let delete = rowButton("Delete", width: 54)
         delete.contentTintColor = .systemRed
         delete.hasDestructiveAction = true
-        delete.isEnabled = blocker == nil && !p.busy && p.error == nil
+        delete.setAccessibilityLabel("\(what): \(m.name)")
+        delete.isEnabled = !targets.isEmpty && blocker == nil && !p.busy && p.error == nil
         delete.onAction = { [weak self, weak app] in
-            guard let self, let app else { return }
+            guard let self, let app, self.pendingDelete?.token == p.token, self.pendingDelete?.busy == false else { return }
             self.pendingDelete?.busy = true
             self.libSig = ""
             self.updateLibrary()
             app.deleteFromLibrary(targets, key: m.key, name: m.name) { [weak self] error in
-                guard let self else { return }
+                guard let self, self.pendingDelete?.token == p.token else { return }
                 if let error {
                     self.pendingDelete?.busy = false
                     self.pendingDelete?.error = error
@@ -7319,6 +7654,14 @@ final class PanelContentView: NSView, NSSearchFieldDelegate, NSMenuDelegate {
     }
 
     private func fitHeight() {
+        let available = (window?.screen ?? NSScreen.main)?.visibleFrame.height ?? 900
+        let limit = max(140, available - 175 - (errorStrip.isHidden ? 0 : 60))
+        if let page = pages[tab] {
+            page.height.constant = min(limit, ceil(tabStacks[tab.rawValue].fittingSize.height))
+        } else if tab == .library {
+            let controls = tabStacks[tab.rawValue].fittingSize.height - libScrollHeight.constant
+            libScrollHeight.constant = min(max(100, limit - controls), 480, ceil(libList.fittingSize.height))
+        }
         layoutSubtreeIfNeeded()
         let h = ceil(rootStack.fittingSize.height) + 28
         guard abs(h - fittedHeight) > 0.5 else { return }
@@ -7333,7 +7676,7 @@ final class PanelContentView: NSView, NSSearchFieldDelegate, NSMenuDelegate {
         flushButton.isHidden = plan?.isEmpty ?? true
         guard flushConfirming, let plan else { flushSection.isHidden = true; return }
         let extent = plan.external.map(\.label).joined(separator: ", ")
-        let sig = "\(plan.summary)|\(extent)|\(String(format: "%.1f", plan.panelGB + plan.externalGB))"
+        let sig = "\(plan.summary)|\(extent)|\(String(format: "%.1f", plan.panelGB + plan.externalGB))|\(model.mlxServers.compactMap(\.pid))|\(model.splashServers.compactMap(\.pid))"
         if sig != flushSig {
             flushSig = sig
             flushRows.arrangedSubviews.forEach { $0.removeFromSuperview() }
@@ -7358,9 +7701,7 @@ final class PanelContentView: NSView, NSSearchFieldDelegate, NSMenuDelegate {
 
     private func makeFlushConfirmRow(_ plan: FlushPlan) -> NSView {
         let row = HoverRowView(height: 56)
-        row.layer?.backgroundColor = NSColor.systemOrange.withAlphaComponent(0.10).cgColor
-        row.layer?.borderWidth = 0.5
-        row.layer?.borderColor = NSColor.systemOrange.withAlphaComponent(0.35).cgColor
+        row.emphasis = .systemOrange
 
         let title = uiLabel(String(format: "Flush — frees %.1f GB", plan.panelGB + plan.externalGB),
                             12, .semibold)
@@ -7381,7 +7722,7 @@ final class PanelContentView: NSView, NSSearchFieldDelegate, NSMenuDelegate {
         panelOnly.onAction = { [weak self] in
             guard let self, let app = self.appDelegate else { return }
             self.flushConfirming = false
-            app.performFlush(app.flushPlan(), includeExternal: false)
+            app.performFlush(plan, includeExternal: false)
             self.rebuild()
         }
         let all = rowButton("Stop all", width: 66)
@@ -7390,7 +7731,7 @@ final class PanelContentView: NSView, NSSearchFieldDelegate, NSMenuDelegate {
         all.onAction = { [weak self] in
             guard let self, let app = self.appDelegate else { return }
             self.flushConfirming = false
-            app.performFlush(app.flushPlan(), includeExternal: true)
+            app.performFlush(plan, includeExternal: true)
             self.rebuild()
         }
 
@@ -7442,7 +7783,7 @@ final class PanelContentView: NSView, NSSearchFieldDelegate, NSMenuDelegate {
                 let secs = Int(exp.timeIntervalSinceNow)
                 if secs > 0 { detail = PanelContentView.ejectCountdown(secs) } else { ejecting = true; detail = "Ejecting…" }
             }
-            let act = AppDelegate.activity(for: m, slots: model.ollamaSlots)
+            let act = model.loaded.count == 1 ? AppDelegate.activity(for: m, slots: model.ollamaSlots) : nil
             var info = m.name
             if let ctx = m.contextLength { info += "\ncontext \(AppDelegate.formatTokens(ctx))" }
             if let act {
@@ -7456,7 +7797,7 @@ final class PanelContentView: NSView, NSSearchFieldDelegate, NSMenuDelegate {
             specs.append(RowSpec(key: "ollama:\(m.name)", kind: .model(ModelRow(
                 dot: .systemGreen, pulse: ejecting, name: shortModelName(m.name),
                 size: String(format: "%.1f GB", m.sizeGB), detail: detail,
-                action: RowAction(title: "Eject", enabled: !ejecting,
+                action: RowAction(title: "Eject", enabled: !ejecting && !model.pendingLoads.contains(m.name),
                                   tooltip: ejecting ? "Unloading…" : "Unload from memory",
                                   run: { [weak self] in self?.appDelegate?.unloadModel(m.name) }),
                 info: info, activity: ollamaRowActivity(act)))))
@@ -7616,8 +7957,15 @@ final class PanelContentView: NSView, NSSearchFieldDelegate, NSMenuDelegate {
 
 }
 
-let app = NSApplication.shared
-let delegate = AppDelegate()
-app.delegate = delegate
-app.setActivationPolicy(CommandLine.arguments.contains("--window") ? .regular : .accessory)
-app.run()
+#if !PANEL_TESTS
+@main
+struct LocalAIManager {
+    @MainActor static func main() {
+        let app = NSApplication.shared
+        let delegate = AppDelegate()
+        app.delegate = delegate
+        app.setActivationPolicy(CommandLine.arguments.contains("--window") ? .regular : .accessory)
+        withExtendedLifetime(delegate) { app.run() }
+    }
+}
+#endif
