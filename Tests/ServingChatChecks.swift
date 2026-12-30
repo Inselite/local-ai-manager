@@ -1,0 +1,262 @@
+import Foundation
+
+private struct ServingChatCheckFailure: Error { let message: String }
+
+private actor ServingChatOutputCapture {
+    private var values: [(Int, String, Data)] = []
+    func append(_ status: Int, _ mime: String, _ body: Data) { values.append((status, mime, body)) }
+    func snapshot() -> [(Int, String, Data)] { values }
+}
+
+private struct ServingChatFixture: BenchmarkStreamTransport {
+    let chunks: [Data]
+    var status = 200
+    var mime = "application/json"
+    var responseURL: URL? = nil
+    var contentLength: Int? = nil
+    var failure = false
+    var beforeChunk: (@Sendable (Int) async throws -> Void)? = nil
+
+    func stream(_ request: URLRequest, maximumResponseBytes: Int,
+                receive: @escaping @Sendable (BenchmarkStreamEvent) async throws -> Void) async throws {
+        var headers = ["Content-Type": mime]
+        if let contentLength { headers["Content-Length"] = String(contentLength) }
+        let response = HTTPURLResponse(url: responseURL ?? request.url!, statusCode: status,
+                                       httpVersion: "HTTP/1.1", headerFields: headers)!
+        try await receive(.response(response))
+        for (index, chunk) in chunks.enumerated() {
+            try await beforeChunk?(index)
+            try await receive(.bytes(chunk))
+        }
+        if failure { throw ServingChatCheckFailure(message: "private/path prompt contents upstream engine error") }
+    }
+}
+
+private actor ServingChatIdleFixture: BenchmarkStreamTransport {
+    private var started = false
+    private var waiter: CheckedContinuation<Void, Never>?
+    private var cancelled = false
+    func stream(_ request: URLRequest, maximumResponseBytes: Int,
+                receive: @escaping @Sendable (BenchmarkStreamEvent) async throws -> Void) async throws {
+        started = true
+        waiter?.resume()
+        waiter = nil
+        do { try await Task.sleep(nanoseconds: 60_000_000_000) }
+        catch { cancelled = true; throw error }
+    }
+    func waitForStart() async {
+        if started { return }
+        await withCheckedContinuation { waiter = $0 }
+    }
+    func wasCancelled() -> Bool { cancelled }
+}
+
+enum ServingChatChecks {
+    private static let profile = RuntimeProfile(id: "private-launch", engine: .mlx,
+                                               endpoint: URL(string: "http://127.0.0.1:18473")!,
+                                               model: "/private/model/location/weights", context: 8192)
+    private static var request: [String: Any] { ["model": "local", "messages": [["role": "user", "content": "Hi"]]] }
+
+    static func run() async throws {
+        try clientValidation()
+        try toolAndSchemaTranscripts()
+        try await selectedBudgetAndOrigin()
+        try await privateIdentityAndResponseFiltering()
+        try await incrementalUnicodeAndTools()
+        try await malformedUpstreams()
+        try await cancellation()
+    }
+    private static func require(_ condition: Bool, _ message: String) throws {
+        guard condition else { throw ServingChatCheckFailure(message: message) }
+    }
+    private static func encoded(_ value: Any) throws -> Data { try JSONSerialization.data(withJSONObject: value, options: [.sortedKeys]) }
+    private static func invalid(_ body: [String: Any]) throws {
+        do { _ = try ServingChat(encoded(body)) }
+        catch ServingError.invalid { return }
+        throw ServingChatCheckFailure(message: "Unsafe or malformed client input was accepted")
+    }
+    private static func clientValidation() throws {
+        let overrides: [(String, Any)] = [
+            ("stream", 1), ("max_tokens", true), ("max_tokens", 2049), ("max_tokens", 1.5),
+            ("temperature", 0.7), ("temperature", false), ("reasoning_effort", "high"), ("cache_salt", "other-client"),
+            ("chat_template_kwargs", ["enable_thinking": true]), ("options", ["num_ctx": 1024]),
+            ("api_key", "secret"), ("base_url", "https://example.invalid"), ("n", 2)
+        ]
+        for (key, value) in overrides {
+            var body = request
+            body[key] = value
+            try invalid(body)
+        }
+        let media: [[String: Any]] = [
+            ["type": "image_url", "image_url": ["url": "http://example.invalid/image"]],
+            ["type": "input_audio", "input_audio": ["data": "AAAA", "format": "wav"]],
+            ["type": "text", "text": "Hi", "url": "https://example.invalid"]
+        ]
+        for block in media {
+            var body = request
+            body["messages"] = [["role": "user", "content": [block]]]
+            try invalid(body)
+        }
+        var body = request
+        body["temperature"] = 0
+        _ = try ServingChat(encoded(body))
+        body["messages"] = [["role": "user", "content": [["type": "text", "text": "one"], ["type": "text", "text": "two"]]]]
+        _ = try ServingChat(encoded(body))
+        body["messages"] = [["role": "assistant", "content": "Earlier reply", "tool_calls": NSNull()], ["role": "user", "content": "Continue"]]
+        _ = try ServingChat(encoded(body))
+        do { _ = try ServingChat(Data(repeating: 32, count: ServingChat.maximumRequestBytes + 1)) }
+        catch ServingError.invalid { return }
+        throw ServingChatCheckFailure(message: "Unbounded request was accepted")
+    }
+    private static func toolAndSchemaTranscripts() throws {
+        let call: [String: Any] = ["id": "call_1", "type": "function", "function": ["name": "read_file", "arguments": "{\"path\":\"main.swift\"}"]]
+        let schema: [String: Any] = ["type": "object", "properties": ["path": ["$ref": "#/$defs/path"]],
+                                     "$defs": ["path": ["type": "string"]], "required": ["path"], "additionalProperties": false]
+        var body = request
+        body["tools"] = [["type": "function", "function": ["name": "read_file", "parameters": schema, "strict": true]]]
+        body["tool_choice"] = ["type": "function", "function": ["name": "read_file"]]
+        body["response_format"] = ["type": "json_schema", "json_schema": ["name": "result", "strict": true, "schema": schema]]
+        body["messages"] = [["role": "user", "content": "Read main.swift"],
+                            ["role": "assistant", "content": NSNull(), "tool_calls": [call]],
+                            ["role": "tool", "tool_call_id": "call_1", "content": "print(1)"]]
+        _ = try ServingChat(encoded(body))
+        var bad = body
+        bad["messages"] = [["role": "assistant", "content": NSNull(), "tool_calls": [call]]]
+        try invalid(bad)
+        bad["messages"] = [["role": "tool", "tool_call_id": "unknown", "content": "untrusted result"]]
+        try invalid(bad)
+        bad = body
+        bad["tools"] = [["type": "function", "function": ["name": "read_file", "description": ["not": "text"]]]]
+        try invalid(bad)
+        bad = body
+        bad["tools"] = [["type": "web_search", "url": "https://example.invalid"]]
+        try invalid(bad)
+        bad = body
+        bad["response_format"] = ["type": "json_schema", "json_schema": ["name": "result", "schema": ["$ref": "https://example.invalid/schema"]]]
+        try invalid(bad)
+        bad = body
+        bad["response_format"] = ["type": "json_schema", "json_schema": ["name": "result", "schema": ["type": "string", "minLength": "invalid"]]]
+        try invalid(bad)
+        bad = body
+        bad["tool_choice"] = ["type": "function", "function": ["name": "undeclared"]]
+        try invalid(bad)
+        var nested: [String: Any] = ["type": "string"]
+        for _ in 0..<34 { nested = ["type": "array", "items": nested] }
+        bad["response_format"] = ["type": "json_schema", "json_schema": ["name": "result", "schema": nested]]
+        try invalid(bad)
+    }
+    private static func upstream(_ action: () async throws -> Void) async throws {
+        do { try await action() }
+        catch ServingError.upstream { return }
+        throw ServingChatCheckFailure(message: "Expected a sanitized upstream failure")
+    }
+    private static func selectedBudgetAndOrigin() async throws {
+        var body = request
+        body["max_tokens"] = 513
+        let chat = try ServingChat(encoded(body), transport: ServingChatFixture(chunks: []))
+        do {
+            try await chat.send(profile: profile, modelID: "default_model", settings: .init()) { _, _, _ in }
+            throw ServingChatCheckFailure(message: "Client escaped the measured output budget")
+        } catch ServingError.invalid { }
+        var blocked = profile
+        blocked = RuntimeProfile(id: blocked.id, engine: .mlx, endpoint: URL(string: "http://localhost:18473")!, context: 8192)
+        let unsafe = blocked
+        try await upstream {
+            try await chat.send(profile: unsafe, modelID: "default_model", settings: .init()) { _, _, _ in }
+        }
+    }
+    private static func completion(_ identity: String) -> [String: Any] {
+        ["model": identity, "id": "/private/model/location", "object": "chat.completion", "created": 1,
+         "choices": [["index": 0, "message": ["role": "assistant", "content": "Hello", "private_path": "/private/model/location"], "finish_reason": "stop"]],
+         "usage": ["prompt_tokens": 9, "completion_tokens": 1, "total_tokens": 10], "engine_error": "private engine diagnostics"]
+    }
+    private static func privateIdentityAndResponseFiltering() async throws {
+        for identity in ["default_model", profile.model!, "weights"] {
+            let capture = ServingChatOutputCapture()
+            let chat = try ServingChat(encoded(request), transport: ServingChatFixture(chunks: [try encoded(completion(identity))]))
+            try await chat.send(profile: profile, modelID: "default_model", settings: .init()) { status, mime, data in
+                await capture.append(status, mime, data)
+            }
+            let values = await capture.snapshot()
+            try require(values.count == 1 && values[0].0 == 200 && values[0].1 == "application/json", "Nonstream reply was not atomic JSON")
+            let text = String(decoding: values[0].2, as: UTF8.self)
+            let reply = try JSONSerialization.jsonObject(with: values[0].2) as! [String: Any]
+            try require(reply["model"] as? String == "local" && !text.contains("private") && !text.contains("weights") && !text.contains("diagnostics"), "Response leaked launch identity or diagnostics")
+        }
+    }
+    private static func frame(_ object: [String: Any]) throws -> Data {
+        var data = Data("data: ".utf8)
+        data.append(try encoded(object))
+        data.append(Data("\r\n\r\n".utf8))
+        return data
+    }
+    private static func incrementalUnicodeAndTools() async throws {
+        let capture = ServingChatOutputCapture()
+        let firstJSON = try frame(["model": "default_model", "choices": [["index": 0, "delta": ["role": "assistant", "content": "Hé🙂"], "finish_reason": NSNull()]]])
+        let first = Data(("\u{FEFF}" + String(decoding: firstJSON, as: UTF8.self).replacingOccurrences(of: "\r\n", with: "\r")).utf8)
+        let call = try frame(["model": "default_model", "choices": [["index": 0, "delta": ["tool_calls": [["index": 0, "id": "call_1", "type": "function", "function": ["name": "read_file", "arguments": "{\"path\":"]]]], "finish_reason": NSNull()]]])
+        let end = try frame(["model": "default_model", "choices": [["index": 0, "delta": ["tool_calls": [["index": 0, "function": ["arguments": "\"main.swift\"}"]]]], "finish_reason": "tool_calls"]]])
+        let usage = try frame(["model": "default_model", "choices": [], "usage": ["prompt_tokens": 9, "completion_tokens": 12, "total_tokens": 21]])
+        // Split every UTF-8 byte; the second event must see the first already relayed.
+        var chunks = first.map { Data([$0]) }
+        chunks += [call, end, usage, Data("data: [DONE]\n\n".utf8)]
+        let firstCount = first.count
+        let fixture = ServingChatFixture(chunks: chunks, mime: "text/event-stream; charset=utf-8", beforeChunk: { index in
+            if index == firstCount {
+                let values = await capture.snapshot()
+                try require(values.count == 1, "SSE buffered until generation finished")
+            }
+        })
+        var body = request
+        body["stream"] = true
+        let chat = try ServingChat(encoded(body), transport: fixture)
+        try await chat.send(profile: profile, modelID: "default_model", settings: .init()) { status, mime, data in
+            await capture.append(status, mime, data)
+        }
+        let values = await capture.snapshot()
+        let text = values.map { String(decoding: $0.2, as: UTF8.self) }.joined()
+        try require(values.count == 5 && values.allSatisfy({ $0.0 == 200 && $0.1 == "text/event-stream" }) && text.contains("Hé🙂") && text.contains("read_file") && text.hasSuffix("data: [DONE]\n\n") && !text.contains("default_model"), "SSE text, tools, usage or stable alias was corrupted")
+    }
+    private static func malformedUpstreams() async throws {
+        var badBudget = completion("default_model")
+        badBudget["usage"] = ["prompt_tokens": 10, "completion_tokens": 513]
+        let fixtures: [ServingChatFixture] = [
+            ServingChatFixture(chunks: [try encoded(completion("/unrelated/private/model"))]),
+            ServingChatFixture(chunks: [try encoded(badBudget)]),
+            ServingChatFixture(chunks: [Data("{\"error\":\"private engine error\"}".utf8)]),
+            ServingChatFixture(chunks: [], status: 302, responseURL: URL(string: "http://example.invalid/redirect")),
+            ServingChatFixture(chunks: [], contentLength: ServingChat.maximumResponseBytes + 1),
+            ServingChatFixture(chunks: [Data(repeating: 32, count: ServingChat.maximumResponseBytes + 1)]),
+            ServingChatFixture(chunks: [], failure: true)
+        ]
+        for fixture in fixtures {
+            let capture = ServingChatOutputCapture()
+            let chat = try ServingChat(encoded(request), transport: fixture)
+            try await upstream { try await chat.send(profile: profile, modelID: "default_model", settings: .init()) { status, mime, data in await capture.append(status, mime, data) } }
+            let values = await capture.snapshot()
+            try require(values.isEmpty, "Invalid nonstream upstream leaked a response")
+        }
+        let valid = try frame(["model": "default_model", "choices": [["index": 0, "delta": ["content": "partial"], "finish_reason": NSNull()]]])
+        let terminal = try frame(["model": "default_model", "choices": [["index": 0, "delta": [:], "finish_reason": "stop"]]])
+        for data in [valid, valid + Data("data: [DONE]\n\n".utf8), terminal + Data("data: [DONE]".utf8), terminal + Data("data: [DONE]\n\ndata: {}\n\n".utf8), Data("event: error\ndata: {\"error\":\"private\"}\n\n".utf8)] {
+            var body = request
+            body["stream"] = true
+            let capture = ServingChatOutputCapture()
+            let chat = try ServingChat(encoded(body), transport: ServingChatFixture(chunks: [data], mime: "text/event-stream"))
+            try await upstream { try await chat.send(profile: profile, modelID: "default_model", settings: .init()) { status, mime, data in await capture.append(status, mime, data) } }
+            let values = await capture.snapshot()
+            try require(!values.contains(where: { String(decoding: $0.2, as: UTF8.self).contains("[DONE]") }), "Truncated or malformed stream claimed completion")
+        }
+    }
+    private static func cancellation() async throws {
+        let fixture = ServingChatIdleFixture()
+        let chat = try ServingChat(encoded(request), transport: fixture)
+        let task = Task { try await chat.send(profile: profile, modelID: "default_model", settings: .init()) { _, _, _ in } }
+        await fixture.waitForStart()
+        task.cancel()
+        do { try await task.value; throw ServingChatCheckFailure(message: "Cancellation unexpectedly succeeded") }
+        catch is CancellationError { }
+        let cancelled = await fixture.wasCancelled()
+        try require(cancelled, "Cancellation did not interrupt the idle upstream")
+    }
+}

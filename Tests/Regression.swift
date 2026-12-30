@@ -6,9 +6,97 @@ struct Regression {
     @MainActor static func main() throws {
         let home = AppPaths.home
         let executable = URL(fileURLWithPath: CommandLine.arguments[0]).resolvingSymlinksInPath()
+        if executable.lastPathComponent == "llama-server" {
+            try ForegroundFixture.respond()
+            return
+        }
         let scratch = URL(fileURLWithPath: home).resolvingSymlinksInPath()
         precondition(scratch.path == executable.deletingLastPathComponent().path && scratch.lastPathComponent.hasPrefix("local-ai-check."))
+        // AppKit can stop Swift's async-main run loop before an awaited UI
+        // interaction resumes. Keep its event pump alive until the checks finish.
+        Task { @MainActor in
+            do {
+                try await checks(home: home)
+                exit(0)
+            } catch {
+                FileHandle.standardError.write(Data("Regression failed: \(error)\n".utf8))
+                exit(1)
+            }
+        }
+        if CommandLine.arguments.contains("--benchmark-only") { dispatchMain() }
+        let app = NSApplication.shared
+        app.setActivationPolicy(CommandLine.arguments.contains("--ui-only") ? .regular : .accessory)
+        app.run()
+    }
+
+    @MainActor private static func checks(home: String) async throws {
         let fm = FileManager.default
+        if !CommandLine.arguments.contains("--ui-only") {
+            try await LoopAdapterChecks.run(home: home)
+            try await RapidTuningChecks.run(home: home)
+            try await EnhancementChecks.run(home: home)
+            try await IntelligenceChecks.run(home: home)
+        }
+        if CommandLine.arguments.contains("--enhancements-only") {
+            try BenchmarkInspectorChecks.run(home: home)
+            try BenchmarkMemoryChecks.run()
+            try await BenchmarkStreamChecks.run()
+            try await BenchmarkChecks.run(home: home)
+            try await RecommendationChecks.run(home: home)
+            try await QualityChecks.run()
+            try QualityBusinessChecks.run()
+            try await QualityCodeChecks.run()
+            try await ServingChatChecks.run()
+            try await ServingSessionChecks.run(home: home)
+            try await LocalAPIChecks.run(home: home)
+            try await runWindowChecks(manager: AppDelegate())
+            return
+        }
+        if !CommandLine.arguments.contains("--benchmark-only") { try EngineUpdateChecks.run(home: home) }
+        if !CommandLine.arguments.contains("--ui-only") {
+            try ProfileEditChecks.run(home: home)
+            try await RuntimeActivityChecks.sharedModels()
+            try await RuntimeActivityChecks.run(home: home)
+            try await LocalAPIChecks.run(home: home)
+        }
+        if CommandLine.arguments.contains("--runtime-only") {
+            try CatalogChecks.run(home: home)
+            try OwnedServerChecks.run(home: home)
+            try await BackendChecks.checkPolling(home: home)
+            try await RuntimeClientChecks.run()
+            try await ForegroundFixture.run(home: home)
+            try await ServingSessionChecks.run(home: home)
+            try await ServingHTTPChecks.run()
+            try await runWindowChecks(manager: AppDelegate())
+            return
+        }
+        if CommandLine.arguments.contains("--ui-only") {
+            try await runWindowChecks(manager: AppDelegate())
+            return
+        }
+        try BenchmarkInspectorChecks.run(home: home)
+        try BenchmarkMemoryChecks.run()
+        try await BenchmarkStreamChecks.run()
+        try await BenchmarkChecks.run(home: home)
+        try await RecommendationChecks.run(home: home)
+        try await LlamaBuildChecks.run(home: home)
+        try await ServingHTTPChecks.run()
+        try await ServingChatChecks.run()
+        try await ServingSessionChecks.run(home: home)
+        try await ExternalBenchmarkChecks.run(home: home)
+        try await QualityChecks.run()
+        try QualityBusinessChecks.run()
+        try await QualityCodeChecks.run()
+        print("PASS: benchmark metadata, memory, stream timing, workload scoring, cancellation and history")
+        if CommandLine.arguments.contains("--benchmark-only") {
+            try CatalogChecks.run(home: home)
+            try OwnedServerChecks.run(home: home)
+            try await RuntimeClientChecks.run()
+            try await BackendChecks.checkPolling(home: home)
+            try await ForegroundFixture.run(home: home)
+            print("PASS: benchmark server validation and runtime clients")
+            return
+        }
         let file = ServerFile(url: URL(fileURLWithPath: home + "/servers.json"))
         let malformed = Data("[{".utf8)
         try malformed.write(to: file.url)
@@ -75,19 +163,32 @@ struct Regression {
         model.engineJobs[.mlx] = EngineJob(kind: .mlx, action: "Updating", usesHomebrew: false, step: "Installing")
         precondition(model.startBlocker(.mlx) != nil && model.startBlocker(.ollama) == nil)
         model.engineJobs = [:]
-        model.hfJob = HFJob(target: .splash, model: "Studio/Small", status: "Starting")
+        let starting = HFJob(target: .splash, model: "Studio/Small", status: "Starting")
+        model.jobs.begin(starting)
         precondition(manager.engineBlocker(.splish, removing: true) != nil)
-        manager.cancelHFJob()
-        precondition(model.activeJob == nil && manager.engineBlocker(.splish, removing: true) == nil)
+        manager.cancelHFJob(starting.id)
+        precondition(!model.jobs.busy && manager.engineBlocker(.splish, removing: true) == nil)
+        try BackendChecks.run(home: home, app: manager)
+        try CatalogChecks.run(home: home)
+        try OwnedServerChecks.run(home: home)
+        try await RuntimeClientChecks.run()
+        try await BackendChecks.checkPolling(home: home)
+        try await ForegroundFixture.run(home: home)
         print("PASS: process identity, saved and running models, external flush, maintenance exclusion, cancellation")
+        try await runWindowChecks(manager: manager)
+    }
+
+    @MainActor static func runWindowChecks(manager: AppDelegate) async throws {
+        let model = manager.model
 
         // Real AppKit rows, actions and keyboard events with synthetic model metadata.
         let gib = 1_073_741_824.0
-        let models = ["Orchard-27B-Instruct:Q8_0", "Orchard-27B-Instruct:Q4_K_M", "Meadow-8B:Q5_K_M"].enumerated().map { index, name in
-            let instance = LibraryInstance(backend: .ollama, ref: name, repo: "Studio/Orchard", weightsBytes: [26.6, 15.3, 5.4][index] * gib, files: [:])
+        let models = ["Orchard-27B-Instruct:Q8_0", "Orchard-27B-Instruct:Q4_K_M", "Meadow-8B:Q5_K_M",
+                      "Studio-Long-Context-Reasoning-Mixture-of-Experts-Instruct-2026-Preview-35B-A3B:Q4_K_M"].enumerated().map { index, name in
+            let instance = LibraryInstance(backend: .ollama, ref: name, repo: "Studio/Orchard", weightsBytes: [26.6, 15.3, 5.4, 19.2][index] * gib, files: [:])
             return LibraryModel(key: name.lowercased(), name: name, repo: instance.repo, instances: [instance])
         }
-        model.library = LibrarySnapshot(models: models, diskBytes: 47.3 * gib, duplicates: [], freeBytes: 128 * gib, scannedAt: Date())
+        model.library = LibrarySnapshot(models: models, diskBytes: 66.5 * gib, duplicates: [], freeBytes: 128 * gib, scannedAt: Date())
         model.ollamaUp = true
         model.installed = models.map(\.name)
         model.loaded = [OllamaLoaded(name: models[2].name, sizeGB: 6.5, contextLength: 8192, expiresAt: nil)]
@@ -103,57 +204,157 @@ struct Regression {
         model.engines[.ollama] = EngineState(kind: .ollama, installed: true, method: .app, version: "1.0", root: "/Applications/Ollama.app", latest: "1.1")
         model.enginesScannedAt = Date()
         UserDefaults.standard.set(Date(), forKey: "enginesCheckedAt")
-        let panel = PanelContentView(model: model, appDelegate: manager)
-        let window = NSWindow(contentRect: panel.frame, styleMask: [.titled], backing: .buffered, defer: false)
-        window.title = "Local AI Manager"
-        window.contentView = panel
-        window.makeKeyAndOrderFront(nil)
+        let dashboard = PanelContentView(model: model, appDelegate: manager)
+        let pop = NSWindow(contentRect: dashboard.frame, styleMask: [.titled], backing: .buffered, defer: false)
+        pop.title = "Local AI Manager"
+        pop.contentView = dashboard
+        pop.setContentSize(NSSize(width: PanelContentView.preferredWidth, height: dashboard.fittedHeight))
+        let output = CommandLine.arguments.last!
+        func settle(_ win: NSWindow) async throws {
+            win.contentView?.layoutSubtreeIfNeeded()
+            win.displayIfNeeded()
+            try await Task.sleep(for: .milliseconds(420))
+        }
+        pop.makeKeyAndOrderFront(nil)
+        for (name, mode) in [("light", NSAppearance.Name.aqua), ("dark", .darkAqua)] {
+            pop.appearance = NSAppearance(named: mode)
+            try await settle(pop)
+            manager.snapshotDebugWindow(to: output + "/dashboard-\(name).png")
+        }
+        pop.orderOut(nil)
+        let history = BenchmarkHistory(directory: URL(fileURLWithPath: AppPaths.home + "/preview-history"))
+        let report = try WorkspaceEvidence.make(history: history)
+        let workspace = ManagementWindow(app: manager, history: history)
+        manager.management = workspace
+        workspace.open(.library)
+        let window = workspace.window!
+        let panel = workspace.panel
         func descendants(_ view: NSView) -> [NSView] { [view] + view.subviews.flatMap(descendants) }
         func key(_ key: String) {
             let event = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: .command, timestamp: 0,
                                         windowNumber: window.windowNumber, context: nil, characters: key,
                                         charactersIgnoringModifiers: key, isARepeat: false, keyCode: 0)!
-            precondition(panel.performKeyEquivalent(with: event))
-            window.setContentSize(NSSize(width: PanelContentView.preferredWidth, height: panel.fittedHeight))
-            panel.layoutSubtreeIfNeeded()
+            precondition(window.performKeyEquivalent(with: event))
+            window.contentView?.layoutSubtreeIfNeeded()
         }
-        let output = CommandLine.arguments.last!
         for (name, mode) in [("light", NSAppearance.Name.aqua), ("dark", .darkAqua)] {
             window.appearance = NSAppearance(named: mode)
-            for (index, page) in ["running", "library", "engines"].enumerated() {
-                key(String(index + 1))
-                RunLoop.current.run(until: Date().addingTimeInterval(0.23))
+            for (shortcut, page) in [("1", "running"), ("2", "library"), ("3", "engines"), ("4", "recommendations"), ("5", "benchmarks"), (",", "settings")] {
+                key(shortcut)
+                if shortcut == "4" {
+                    descendants(window.contentView!).compactMap { $0 as? RecommendationsPane }.first?.displayPreview(report)
+                }
+                try await settle(window)
                 let path = output + "/\(page)-\(name).png"
-                manager.snapshotDebugWindow(to: path)
+                manager.snapshotDebugWindow(to: path, window: window)
                 precondition(NSImage(contentsOfFile: path) != nil)
             }
         }
+        key("3")
+        let auto = descendants(panel).compactMap { $0 as? NSButton }.first { $0.title == "Automatic Updates…" }!
+        auto.performClick(nil)
+        try await settle(window)
+        guard let updateSheet = window.attachedSheet else { preconditionFailure("Missing automatic update options") }
+        let options = descendants(updateSheet.contentView!).compactMap { $0 as? NSButton }
+        precondition(!options.contains { $0.title == "MLX" || $0.title == "Splish" }, "Uninstalled software was offered automatic maintenance")
+        let optIn = options.first { $0.title == "Ollama" }!
+        optIn.performClick(nil)
+        precondition(optIn.state == .on)
+        manager.snapshotDebugWindow(to: output + "/engine-updates-dark.png", window: window)
+        window.endSheet(updateSheet, returnCode: .alertSecondButtonReturn)
+        try await settle(window)
+        precondition(!manager.automaticUpdates.isEnabled(model.engines[.ollama]!), "Cancel enabled unattended updates")
+        let filter = descendants(panel).compactMap { $0 as? NSSegmentedControl }.first { $0.segmentCount == 3 && $0.label(forSegment: 0) == "Installed" }!
+        for (segment, name) in [(1, "available"), (2, "connected")] {
+            filter.selectedSegment = segment
+            precondition(filter.sendAction(filter.action, to: filter.target))
+            try await settle(window)
+            let text = descendants(panel).compactMap { ($0 as? NSTextField)?.stringValue }
+            if segment == 1 { precondition(text.contains("Strata") && text.contains("MLX-Serve") && text.contains("Basalt")) }
+            if segment == 2 { precondition(text.contains("Live services")) }
+            manager.snapshotDebugWindow(to: output + "/\(name)-dark.png", window: window)
+        }
+        key("l")
+        try await settle(window)
+        guard let sheet = window.attachedSheet else { preconditionFailure("Load Model did not present a sheet") }
+        let fields = descendants(sheet.contentView!).compactMap { $0 as? NSTextField }
+        let disclosure = fields.first { $0.stringValue.contains("without a password") }!
+        precondition(disclosure.bounds.height >= 44 && disclosure.lineBreakMode == .byWordWrapping,
+                     "Automatic loading clipped the local API access notice")
+        manager.snapshotDebugWindow(to: output + "/load-dark.png", window: window)
+        let mode = descendants(sheet.contentView!).compactMap { $0 as? NSSegmentedControl }.first { $0.label(forSegment: 0) == "Automatic" }!
+        mode.selectedSegment = 1
+        precondition(mode.sendAction(mode.action, to: mode.target))
+        try await settle(sheet)
+        let choices = descendants(sheet.contentView!).compactMap { $0 as? NSPopUpButton }.flatMap(\.itemTitles)
+        precondition(choices.contains("Ollama") && !choices.contains(models[2].name), "Manual load offered the already running copy")
+        let picker = descendants(sheet.contentView!).compactMap { $0 as? NSPopUpButton }.first { $0.itemTitles.contains(models[0].name) }!
+        precondition(picker.bounds.width >= 300 && picker.bounds.width < sheet.frame.width, "Model picker collapsed or overflowed")
+        manager.snapshotDebugWindow(to: output + "/manual-dark.png", window: window)
+        window.endSheet(sheet, returnCode: .alertSecondButtonReturn)
+        try await settle(window)
+        manager.toggleLocalAPI(in: window)
+        try await settle(window)
+        guard let start = window.attachedSheet else { preconditionFailure("Missing API port sheet") }
+        let port = descendants(start.contentView!).compactMap { $0 as? NSTextField }.first { $0.isEditable }!
+        precondition(port.stringValue == String(manager.localAPI.port) && port.bounds.width >= 90, "Port field clipped")
+        manager.snapshotDebugWindow(to: output + "/api-start-dark.png", window: window)
+        window.endSheet(start, returnCode: .alertFirstButtonReturn)
+        try await settle(window)
+        precondition(manager.localAPI.phase == .stopped, "Cancel started a listener")
         key("f")
+        precondition(workspace.page == .library && window.firstResponder is NSTextView, "Find should focus library search")
+        window.setContentSize(window.contentMinSize)
+        try await settle(window)
+        let compactSize = window.frame.size
         let labels = descendants(panel).compactMap { ($0 as? NSTextField)?.stringValue }
         precondition(labels.contains { $0.contains("Q8_0") } && labels.contains { $0.contains("Q4_K_M") })
         let menus = descendants(panel).compactMap { ($0 as? NSPopUpButton)?.menu }
         let menu = menus.first { $0.items.contains { $0.title.hasPrefix("Delete from") } }!
         menu.performActionForItem(at: menu.items.firstIndex { $0.title.hasPrefix("Delete from") }!)
         precondition(descendants(panel).contains { ($0 as? NSButton)?.title == "Delete" })
-        manager.snapshotDebugWindow(to: output + "/confirm-dark.png")
+        try await settle(window)
+        manager.snapshotDebugWindow(to: output + "/confirm-dark.png", window: window)
         precondition(panel.cancelCurrentAction())
         precondition(!descendants(panel).contains { ($0 as? NSButton)?.title == "Delete" })
         let controls = descendants(panel)
         let online = controls.compactMap { $0 as? NSButton }.first { $0.title == "Hugging Face" }!
-        if online.state == .on { online.performClick(nil) }
+        if online.state == .on {
+            online.state = .off
+            precondition(online.sendAction(online.action, to: online.target))
+        }
         let search = controls.compactMap { $0 as? NSSearchField }.first!
         search.stringValue = "Orchard"
         panel.controlTextDidChange(Notification(name: NSControl.textDidChangeNotification, object: search))
-        RunLoop.current.run(until: Date().addingTimeInterval(0.9))
+        try await Task.sleep(for: .milliseconds(900))
         let visible = descendants(panel).compactMap { ($0 as? NSTextField)?.stringValue }
         precondition(visible.contains("Orchard-27B-Instruct") && !visible.contains("Meadow-8B"))
         precondition(!model.hfSearching && model.hfQuery.isEmpty && model.hfError == nil)
-        manager.snapshotDebugWindow(to: output + "/local-search-dark.png")
+        manager.snapshotDebugWindow(to: output + "/local-search-dark.png", window: window)
+        search.stringValue = "does-not-exist"
+        panel.controlTextDidChange(Notification(name: NSControl.textDidChangeNotification, object: search))
+        try await settle(window)
+        manager.snapshotDebugWindow(to: output + "/empty-dark.png", window: window)
         precondition(panel.cancelCurrentAction() && search.stringValue.isEmpty)
         model.loaded = (1...30).map { OllamaLoaded(name: "Server-\($0)", sizeGB: 0.5, contextLength: nil, expiresAt: nil) }
         key("1")
+        try await settle(window)
+        precondition(window.frame.size == compactSize, "A model refresh resized the manager")
         let scrolls = descendants(panel).compactMap { $0 as? NSScrollView }.filter { !$0.isHiddenOrHasHiddenAncestor }
-        precondition(scrolls.contains { ($0.documentView?.bounds.height ?? 0) > $0.contentView.bounds.height })
+        guard let overflow = scrolls.first(where: { ($0.documentView?.bounds.height ?? 0) > $0.contentView.bounds.height }) else {
+            preconditionFailure("Expected an overflowing model list")
+        }
+        precondition(!overflow.hasVerticalScroller)
+        let initialY = overflow.contentView.bounds.minY
+        let wheel = CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 1, wheel1: -160, wheel2: 0, wheel3: 0)!
+        overflow.scrollWheel(with: NSEvent(cgEvent: wheel)!)
+        try await settle(window)
+        precondition(overflow.contentView.bounds.minY > initialY, "Hiding the scroll indicator disabled scrolling")
+        window.close()
+        manager.showManager(.engines)
+        precondition(manager.management?.window === window && window.isVisible && workspace.page == .engines)
+        window.close()
+        try Data().write(to: URL(fileURLWithPath: AppPaths.home + "/ui-complete"))
         print("PASS: light/dark AppKit rendering, keyboard navigation, distinct variants, delete cancellation, scroll overflow")
     }
 }
