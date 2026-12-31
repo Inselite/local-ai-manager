@@ -87,6 +87,10 @@ struct RuntimeObservation: Equatable, Codable, Sendable {
 
 struct RuntimeError: LocalizedError, Sendable {
     let message: String
-    init(_ message: String) { self.message = message }
+    let shortfallBytes: UInt64?
+    init(_ message: String, shortfallBytes: UInt64? = nil) {
+        self.message = message
+        self.shortfallBytes = shortfallBytes
+    }
     var errorDescription: String? { message }
 }

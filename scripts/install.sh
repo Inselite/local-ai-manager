@@ -46,4 +46,7 @@ for _ in 1 2 3 4 5; do
     sleep 1
 done
 launchctl print "gui/$(id -u)/$LABEL" >/dev/null
+if [ -f "$HOME/Library/Application Support/Local AI Manager/agents/state.json" ]; then
+    "$DEST/Contents/Resources/configure-agents" setup
+fi
 echo "Installed $DEST — look for the memory-chip icon in the menu bar."

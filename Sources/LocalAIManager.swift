@@ -28,6 +28,10 @@ enum AppPaths {
         return NSString(string: path).expandingTildeInPath
     }
 
+    static func shellQuote(_ argument: String) -> String {
+        "'" + argument.replacingOccurrences(of: "'", with: "'\\''") + "'"
+    }
+
     static let stateDir: String = {
         let fm = FileManager.default
         let dir = AppPaths.expand("~/Library/Application Support/Local AI Manager")
@@ -2501,6 +2505,10 @@ final class PressureGraphView: NSView {
     lazy var mlxTypes = readMlxTypes()
 
     private func readMlxTypes() -> (lm: Set<String>, vlm: Set<String>) {
+        Self.installedMlxTypes(mlxBinDir)
+    }
+
+    nonisolated static func installedMlxTypes(_ mlxBinDir: String) -> (lm: Set<String>, vlm: Set<String>) {
         let fm = FileManager.default
         let lib = ((mlxBinDir as NSString).deletingLastPathComponent as NSString).appendingPathComponent("lib")
         guard let py = (try? fm.contentsOfDirectory(atPath: lib))?.first(where: { $0.hasPrefix("python") }) else { return ([], []) }
@@ -3496,7 +3504,8 @@ final class LibraryStore {
     }
 
     /// Debug windows (`--window`) look but don't touch: no favorites, stats or history are written.
-    static let readOnly = CommandLine.arguments.contains { ["--window", "--dump-library", "--dump-engines", "--dump-runtimes"].contains($0) }
+    static let readOnly = CommandLine.arguments.dropFirst().starts(with: ["--benchmark", "agents"]) ||
+        CommandLine.arguments.contains { ["--window", "--dump-library", "--dump-engines", "--dump-runtimes"].contains($0) }
 
     func save() {
         guard !LibraryStore.readOnly, readError == nil else { return }
@@ -6235,6 +6244,10 @@ final class PanelContentView: NSView, NSSearchFieldDelegate, NSMenuDelegate {
         actions.alignment = .centerY
         actions.spacing = 8
         if workspace {
+            let agent = rowButton("Coding Agent…", width: 108)
+            agent.toolTip = "Open OMP or Pi with a local model and project folder"
+            agent.onAction = { [weak self] in self?.appDelegate?.showCodingAgent() }
+            actions.addArrangedSubview(agent)
             let tune = rowButton("Enhancements…", width: 115)
             tune.toolTip = "Choose a checkpoint, tune inference or compare configurations"
             tune.onAction = { [weak self] in self?.appDelegate?.showEnhancements() }
@@ -8027,6 +8040,9 @@ final class PanelContentView: NSView, NSSearchFieldDelegate, NSMenuDelegate {
         }
         if m.instances.contains(where: { $0.backend == .mlx || $0.backend == .ollama || $0.ggufPath != nil }) {
             menu.addItem(menuItem("Model Enhancements…") { [weak app] in app?.showEnhancements(modelKey: m.key) })
+            if workspace {
+                menu.addItem(menuItem("Open in Coding Agent…") { [weak app] in app?.showCodingAgent(modelKey: m.key) })
+            }
         }
         menu.addItem(contextWindowMenu(m))
         menu.addItem(.separator())

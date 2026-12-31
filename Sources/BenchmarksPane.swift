@@ -210,10 +210,6 @@ private enum BenchmarksFormat {
         }
     }
 
-    static func quoted(_ value: String) -> String {
-        "'" + value.replacingOccurrences(of: "'", with: "'\\''") + "'"
-    }
-
     @MainActor static func copy(_ text: String) {
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(text, forType: .string)
@@ -221,7 +217,7 @@ private enum BenchmarksFormat {
 
     static func command(_ arguments: String) -> String {
         let executable = Bundle.main.executableURL?.path ?? CommandLine.arguments[0]
-        return quoted(executable) + " --benchmark " + arguments
+        return AppPaths.shellQuote(executable) + " --benchmark " + arguments
     }
 }
 

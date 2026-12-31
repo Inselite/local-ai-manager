@@ -5,6 +5,7 @@ import CoreFoundation
 /// template, model path, cache namespace, or inference policy.
 struct ServingChat: Sendable {
     let model: String
+    let thinking: BenchmarkSuite.Thinking
     private let body: Data
     private let streaming: Bool
     private let requestedTokens: Int?
@@ -12,14 +13,38 @@ struct ServingChat: Sendable {
     static let maximumRequestBytes = 1024 * 1024
     static let maximumResponseBytes = 8 * 1024 * 1024
 
-    init(_ data: Data) throws {
-        try self.init(data, transport: ServingChatURLTransport())
+    init(_ data: Data, agent: Bool = false) throws {
+        try self.init(data, transport: ServingChatURLTransport(), agent: agent)
     }
 
-    init(_ data: Data, transport: any BenchmarkStreamTransport) throws {
+    init(_ data: Data, transport: any BenchmarkStreamTransport, agent: Bool = false) throws {
         guard !data.isEmpty, data.count <= Self.maximumRequestBytes,
               var object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             throw ServingError.invalid("Expected a bounded JSON chat request.")
+        }
+        if agent, let effort = object.removeValue(forKey: "reasoning_effort") {
+            switch effort as? String {
+            // OMP encodes off as minimal for generic OpenAI-compatible models.
+            case "none", "off", "minimal": thinking = .off
+            case "low", "medium": thinking = .low
+            case "high": thinking = .high
+            case "xhigh", "max": thinking = .xhigh
+            default: throw ServingError.invalid("Unsupported reasoning effort.")
+            }
+        } else { thinking = .off }
+        if agent {
+            // OMP adds this flag to Qwen requests even in OpenAI mode. Consume
+            // only that boolean; template selection stays under server control.
+            if let options = object["chat_template_kwargs"] as? [String: Any],
+               options.count == 1, let preserve = options["preserve_thinking"] {
+                _ = try ChatInput.bool(preserve)
+                object.removeValue(forKey: "chat_template_kwargs")
+            }
+            // Both clients can request a larger budget for a compaction summary.
+            for key in ["max_tokens", "max_completion_tokens"] {
+                if let value = object[key] { object[key] = min(2048, try ChatInput.integer(value, range: 1...1_048_576)) }
+            }
+            if let store = object["store"], try !ChatInput.bool(store) { object.removeValue(forKey: "store") }
         }
         try ChatInput.keys(object, ["model", "messages", "stream", "stream_options", "max_tokens", "max_completion_tokens",
                                     "tools", "tool_choice", "parallel_tool_calls", "response_format", "n", "temperature"])
@@ -47,7 +72,7 @@ struct ServingChat: Sendable {
             try ChatInput.keys(options, ["include_usage"])
             if let value = options["include_usage"] { _ = try ChatInput.bool(value) }
         }
-        object["messages"] = try ChatInput.messages(object["messages"])
+        object["messages"] = try ChatInput.messages(object["messages"], agent: agent)
         let names = try ChatInput.tools(object["tools"])
         if let choice = object["tool_choice"] {
             if let choice = choice as? String {
@@ -95,6 +120,9 @@ struct ServingChat: Sendable {
             }
         } catch {
             if Task.isCancelled || error is CancellationError { throw CancellationError() }
+            if case ServingError.invalidContext = error {
+                throw ServingError.invalid("Maximum context length exceeded. Compact the conversation or start a new session.")
+            }
             throw ServingError.upstream
         }
     }
@@ -182,7 +210,7 @@ private enum ChatInput {
         }
         throw ServingError.invalid("Only text message content is supported.")
     }
-    static func messages(_ value: Any?) throws -> [[String: Any]] {
+    static func messages(_ value: Any?, agent: Bool) throws -> [[String: Any]] {
         guard let messages = value as? [[String: Any]], !messages.isEmpty, messages.count <= 512 else {
             throw ServingError.invalid("A bounded message transcript is required.")
         }
@@ -190,6 +218,12 @@ private enum ChatInput {
         var seen = Set<String>()
         var normalized: [[String: Any]] = []
         for var message in messages {
+            if agent, message["role"] as? String == "assistant" {
+                // Prior reasoning is not a user-visible reply. Never turn it into prompt text.
+                for key in ["reasoning", "reasoning_content"] where message[key] is String || message[key] is NSNull {
+                    message.removeValue(forKey: key)
+                }
+            }
             try keys(message, ["role", "content", "name", "tool_calls", "tool_call_id"])
             guard let role = message["role"] as? String, ["system", "developer", "user", "assistant", "tool"].contains(role) else {
                 throw ServingError.invalid("Unsupported message role.")
@@ -374,6 +408,7 @@ private actor ServingChatResponse {
     private let id = "chatcmpl-" + UUID().uuidString.lowercased()
     private let created = Int(Date().timeIntervalSince1970)
     private var responseSeen = false
+    private var rejected = false
     private var total = 0
     private var data = Data()
     private var line = Data()
@@ -403,13 +438,24 @@ private actor ServingChatResponse {
         try Task.checkCancellation()
         switch event {
         case .response(let response):
-            guard !responseSeen, response.url == url, response.statusCode == 200,
+            guard !responseSeen, response.url == url else { throw ServingError.upstream }
+            if [400, 413, 422].contains(response.statusCode) {
+                rejected = true
+                responseSeen = true
+                return
+            }
+            guard response.statusCode == 200,
                   response.expectedContentLength <= Int64(ServingChat.maximumResponseBytes),
                   response.mimeType?.lowercased() == (streaming ? "text/event-stream" : "application/json") else { throw ServingError.upstream }
             responseSeen = true
         case .bytes(let bytes):
             guard responseSeen, bytes.count <= ServingChat.maximumResponseBytes - total else { throw ServingError.upstream }
             total += bytes.count
+            if rejected {
+                guard total <= 64 * 1024 else { throw ServingError.upstream }
+                data.append(bytes)
+                return
+            }
             if !streaming { data.append(bytes); return }
             for byte in bytes {
                 if previousCR {
@@ -472,6 +518,16 @@ private actor ServingChatResponse {
     func finish() async throws {
         try Task.checkCancellation()
         guard responseSeen else { throw ServingError.upstream }
+        if rejected {
+            // Recognize overflow for client compaction without reflecting an
+            // engine's private prompt, diagnostics or checkpoint paths.
+            let detail = String(decoding: data, as: UTF8.self).lowercased()
+            if ["context_length_exceeded", "context length", "exceeds the available context",
+                "exceed_context_size", "prompt is too long", "context window"].contains(where: detail.contains) {
+                throw ServingError.invalidContext
+            }
+            throw ServingError.upstream
+        }
         if streaming {
             // EOF is not an implicit event delimiter or successful completion.
             guard done, line.isEmpty, !sawData else { throw ServingError.upstream }

@@ -1,6 +1,6 @@
 # Local AI Manager · User guide
 
-[Overview](../README.md) · [Install](#install) · [Server profiles](#additional-server-profiles) · [Engine updates](#engines-install-update-remove) · [Storage](#where-things-are-stored) · [Benchmarks](#local-inference-benchmarks) · [Enhancements](#model-enhancements) · [Recommendations](#choosing-a-measured-configuration) · [Local API](#local-chat-api)
+[Overview](../README.md) · [Install](#install) · [Server profiles](#additional-server-profiles) · [Engine updates](#engines-install-update-remove) · [Storage](#where-things-are-stored) · [Benchmarks](#local-inference-benchmarks) · [Enhancements](#model-enhancements) · [Recommendations](#choosing-a-measured-configuration) · [Local API](#local-chat-api) · [OMP and Pi](#omp-and-pi)
 
 ## Getting around
 
@@ -9,6 +9,7 @@ Click the menu-bar memory chip for a compact memory graph, Quick Load and runnin
 Use **⌘1** Running, **⌘2** Model Library, **⌘3** Engines, **⌘4** Recommendations, **⌘5** Benchmarks, **⌘,** Settings, **⌘F** Find Models and **⌘R** Refresh. Escape cancels an open confirmation before dismissing the panel.
 
 **Running**
+- **Coding Agent…** opens [OMP or Pi in Terminal](#omp-and-pi) with a local model and project folder.
 - **Enhancements…** or **Model Library → ⋯ → Model Enhancements…** opens local configuration, comparisons and the loop adapter manager. See [Model enhancements](#model-enhancements).
 - Active Models combines native sessions, the local API and configured server profiles. Separate model instances stay separate. A catalog advertised by a compatible endpoint does not mean those models are loaded. Idle engines do not get placeholder rows.
 - Memory totals include known local usage only. An endpoint’s aggregate is counted once; remote models and missing telemetry don’t add to local RAM. The model graph and sidebar use the same activity snapshot.
@@ -68,7 +69,7 @@ The app is **ad-hoc signed, not notarized**. If macOS blocks it, verify the down
 
 Move the app to its final location before enabling **Settings → Open at Login**. This is off by default. If you installed with `install.sh`, a LaunchAgent already handles startup; the setting shows **Managed by the installer**.
 
-To update, quit the app and replace it with the new release. To remove it, turn off **Open at Login**, quit, and move the app to the Trash. Your models are not touched.
+To update, quit the app and replace it with the new release. If you enabled [OMP and Pi](#omp-and-pi), unload the coding model and run the new app’s setup command below to update its login service. To remove the app, remove that service first, turn off **Open at Login**, quit, and move the app to the Trash. Your models are not touched.
 
 ### Option 2: build from source
 
@@ -365,6 +366,44 @@ curl http://127.0.0.1:11480/v1/session -H 'Content-Type: application/json' \
 `GET /health` reports session state. `POST /v1/session` warms or switches the default, accepting `workload`, `preset`, `context`, `prefer`, `engine` and `model_sha256`. The previous private server is stopped before loading another; the default changes only on success. `POST /v1/cancel` cancels the current operation; `POST /v1/unload` frees an idle model immediately (send `{}` as JSON). A busy server rejects competing work. Disconnecting cancels the request. The next request can reload after an exit, cancellation, resource stop or idle timeout. No failed generation is replayed. Control-C shuts down the listener and its private child. A loaded model holds the benchmark lock; unloading releases it.
 
 Text chat only. The selected configuration sets the output limit and reasoning policy. Tool calls are returned to the client, not executed here. The listener is unauthenticated, loopback-only and intended for trusted local applications on a single-user Mac. Any local process can use it. Do not expose it through a network proxy. The manager does not add chat content to benchmark history.
+
+### OMP and Pi
+
+1. Install **Local AI Manager.app** in `/Applications` or `~/Applications`. Install [OMP](https://github.com/can1357/oh-my-pi) or [Pi Coding Agent](https://github.com/badlogic/pi-mono/tree/main/packages/coding-agent) separately. The launcher checks `~/.local/bin`, `~/.bun/bin`, `/opt/homebrew/bin` and `/usr/local/bin`.
+2. Open **Running → Coding Agent…** or **Model Library → ⋯ → Open in Coding Agent…**. Pick the client, checkpoint, reasoning level if supported, and a trusted project folder.
+3. On first use, select **Enable local-ai for OMP and Pi**, then **Open in Terminal**. The app remembers your selections without changing either client’s defaults.
+
+The login service scans for compatible local models at startup and about every three minutes, even with the manager closed. Launching from the manager also refreshes both lists. Adding or removing a supported checkpoint or engine needs no manual setup. If the last compatible model goes away, the managed entries disappear until one returns. This does **not** download weights or upgrade either CLI.
+
+In the terminal, type `/model` and search for `local-ai`. Restart an already-open client if it still shows the old list. For command-line setup or an app upgrade, use the bundled helper (`~/Applications` for a source install):
+
+```sh
+AGENTS="/Applications/Local AI Manager.app/Contents/Resources/configure-agents"
+"$AGENTS" setup
+```
+
+To list models or start directly from your project directory:
+
+```sh
+omp models local-ai
+pi --list-models local-ai
+# Replace ID with the model ID from the list.
+omp --offline --model local-ai/ID
+pi --offline --model local-ai/ID
+```
+
+The first prompt loads the selected weights. Switching checkpoints releases the old server first. Only one request runs at a time; wait for it to finish before sending work from another client. No cloud model is substituted. Unlike **Automatic**, this is your explicit choice, not a benchmark recommendation. A listed model may still need more free memory, a compatible runtime or a better tool template. Embeddings and drafts are not coding models.
+
+The provider advertises each model’s context window and a 2,048-token reply budget. Use `/compact` before a long conversation fills the window. Thinking controls depend on the model: medium maps to low, and Muse requires reasoning even when off is requested. The client runs tools with your permissions. Review proposed edits and commands, especially when trying an unfamiliar model. `--offline` is not a network sandbox.
+
+Setup uses a separate login service on `127.0.0.1:11481`, not the **Running** listener on 11480. Any local process can use it without authentication. Only the installed catalog is selectable; prompts cannot supply a path, executable or server URL. Idle weights unload after five minutes. To release the benchmark lock sooner, run:
+
+```sh
+curl http://127.0.0.1:11481/health
+curl http://127.0.0.1:11481/v1/unload -H 'Content-Type: application/json' -d '{}'
+```
+
+To disconnect both clients and remove the login service, run `"$AGENTS" remove`. Unload before upgrading or removing the service; automatic inventory refresh does not interrupt an active generation. Setup saves private backups under `~/Library/Application Support/Local AI Manager/agents/backups/`. Changes to a managed `local-ai` entry or the service plist stop synchronization rather than overwriting your edits. Check `syncFailed` in `/health` and run the helper’s `setup` command for details.
 
 ### Testing an external engine
 

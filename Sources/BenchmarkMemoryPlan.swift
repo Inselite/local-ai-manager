@@ -194,7 +194,8 @@ struct BenchmarkMemoryPlan {
         }
         guard advice.decision != .draftRequired, advice.decision != .contextTooSmall else { throw RuntimeError(advice.message) }
         guard selection.shortfallBytes == 0 else {
-            throw RuntimeError("Requested settings need \(Self.format(selection.shortfallBytes)) more after reserve. \(advice.message) No sessions were unloaded.")
+            throw RuntimeError("Requested settings need \(Self.format(selection.shortfallBytes)) more after reserve. \(advice.message) No sessions were unloaded.",
+                               shortfallBytes: selection.shortfallBytes)
         }
         if mode == .standard { return Admission(standard, arguments: []) }
         var notes = standard.assumptions

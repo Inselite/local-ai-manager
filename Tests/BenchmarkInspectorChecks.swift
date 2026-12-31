@@ -84,6 +84,15 @@ enum BenchmarkInspectorChecks {
         try rejects { _ = try inspect(nemotron + [headMap([0, 2])]) }
         try rejects { _ = try inspect(nemotron + [headMap([0, 0, 0, 0])]) }
         try rejects { _ = try inspect(nemotron + [headMap([0, 2, 0, 0xffff_ffff])]) }
+        let recurrent = [text("general.architecture", "qwen35"), number("qwen35.block_count", 65),
+                         number("qwen35.attention.head_count_kv", 4), number("qwen35.attention.head_count", 24),
+                         number("qwen35.attention.key_length", 256), number("qwen35.ssm.state_size", 128)]
+        let hybridKV = try inspect(recurrent + [number("qwen35.full_attention_interval", 4), number("qwen35.nextn_predict_layers", 1)])
+        let hybridMemory = try BenchmarkInspector.memory(hybridKV, engine: .llamaCPP, context: 24_576)
+        precondition(hybridMemory.kvBytes == 24_576 * 17 * 4 * 256 * 4)
+        let unknownInterval = try inspect(recurrent)
+        precondition(unknownInterval.attentionLayers == nil)
+        try rejects { _ = try inspect(recurrent + [number("qwen35.full_attention_interval", 4), number("qwen35.nextn_predict_layers", 65)]) }
         let dory = try inspect([text("general.architecture", "dory2"), number("dory2.num_loops", 4), number("dory2.block_count", 5),
                                 text("dory2.layer_pattern", "*M*-*"), number("dory2.input_layer_count", 1),
                                 number("dory2.recurrent_layer_count", 3), number("dory2.output_layer_count", 1)])

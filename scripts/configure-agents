@@ -1,0 +1,614 @@
+#!/usr/bin/ruby
+# Opt-in only. This script never builds, downloads, edits defaults, or interrupts busy servers.
+require 'json'
+require 'yaml'
+require 'open3'
+require 'optparse'
+require 'tempfile'
+require 'digest'
+require 'etc'
+require 'cgi'
+require 'net/http'
+require 'socket'
+
+class SetupError < StandardError; end
+
+class AgentSetup
+  LABEL = 'io.github.inselite.LocalAIManager.agents'.freeze
+  PROVIDER = 'local-ai'.freeze
+  URL = 'http://127.0.0.1:11481/v1'.freeze
+  COMPAT = {
+    'supportsDeveloperRole' => false, 'supportsStore' => false,
+    'maxTokensField' => 'max_tokens', 'supportsReasoningEffort' => true,
+    'supportsUsageInStreaming' => true, 'thinkingFormat' => 'openai'
+  }.freeze
+
+  def initialize(home, executable, offline)
+    @home = File.realpath(home)
+    @offline = offline
+    @explicit_executable = !executable.nil?
+    @executable = executable || File.join(@home, 'Applications/Local AI Manager.app/Contents/MacOS/LocalAIManager')
+    @executable = File.expand_path(@executable)
+    @directory = File.join(@home, 'Library/Application Support/Local AI Manager/agents')
+    @state_path = File.join(@directory, 'state.json')
+    @plist_path = File.join(@home, 'Library/LaunchAgents', LABEL + '.plist')
+    @omp_path = File.join(@home, '.omp/agent/models.yml')
+    @pi_path = File.join(@home, '.pi/agent/models.json')
+    @domain = "gui/#{Process.uid}"
+    @service = "#{@domain}/#{LABEL}"
+    @snapshots = {}
+    check_directory(@home)
+  end
+
+  def run(action)
+    if !@offline && !@explicit_executable && %w[setup sync].include?(action)
+      bundles = [File.join(@home, 'Applications/Local AI Manager.app'), '/Applications/Local AI Manager.app']
+      bundle = bundles.find { |path| File.expand_path($PROGRAM_NAME) == File.join(path, 'Contents/Resources/configure-agents') }
+      @executable = File.join(bundle, 'Contents/MacOS/LocalAIManager') if bundle
+    end
+    if action == 'sync'
+      check_file(@state_path)
+      fail!('Automatic catalog sync is not enabled. Run setup explicitly first.') unless File.exist?(@state_path)
+      check_directory(@directory)
+    else
+      ensure_directory(@directory)
+    end
+    lock_path = File.join(@directory, 'setup.lock')
+    check_file(lock_path)
+    File.open(lock_path, File::RDWR | File::CREAT | File::NOFOLLOW, 0600) do |lock|
+      fail!('Another configure-agents invocation is running.') unless lock.flock(File::LOCK_EX | File::LOCK_NB)
+      lock.chmod(0600)
+      state_raw = snapshot(@state_path)
+      state = state_raw ? parse_json(state_raw, @state_path) : nil
+      validate_state(state) if state_raw
+      if action == 'sync'
+        fail!('Automatic catalog sync is not enabled. Rerun setup explicitly to migrate this installation.') unless state && state['version'] == 2 && state['catalogSync'] == true
+        verify_installation(state)
+      end
+      # Sync is called by the running server and must never inspect or restart jobs.
+      service = @offline || action == 'sync' ? nil : inspect_service
+      fail!('The LaunchAgent label is already registered by another installation.') if service && !state
+      verify_service(service, state) if service
+      if action == 'remove' && !state
+        puts 'No managed agent setup exists; nothing removed.'
+        return
+      end
+      omp_raw = snapshot(@omp_path)
+      pi_raw = snapshot(@pi_path)
+      omp, tree = parse_yaml(omp_raw || '')
+      pi = pi_raw ? parse_json(pi_raw, @pi_path) : {}
+      validate_config(omp, @omp_path)
+      validate_config(pi, @pi_path)
+      { 'omp' => omp, 'pi' => pi }.each do |client, config|
+        entries = config['providers'] || {}
+        existing = entries[PROVIDER]
+        expected = state && state['providers'][client]
+        modified = entries.key?(PROVIDER) && (!expected || existing != expected)
+        modified ||= action == 'sync' && !expected.nil? && !entries.key?(PROVIDER)
+        fail!("Refusing to overwrite an unrelated or modified #{client} local-ai provider.") if modified
+      end
+      plist_raw = snapshot(@plist_path)
+      if (plist_raw && (!state || Digest::SHA256.hexdigest(plist_raw) != state['plistSHA256'])) || (action == 'sync' && !plist_raw)
+        fail!('Managed LaunchAgent plist is missing, unrelated, or modified; no configuration changed.')
+      end
+      if action == 'setup' || action == 'sync'
+        if action == 'setup'
+          check_executable
+          unless @offline || service
+            begin
+              TCPServer.open('127.0.0.1', 11481) { }
+            rescue Errno::EADDRINUSE
+              fail!('Port 11481 is already in use; no provider was changed.')
+            end
+          end
+          models = load_models
+        else
+          models = validate_models(parse_json(STDIN.read, 'coding-agent model catalog on stdin'))
+        end
+        providers = managed_providers(models)
+        omp_new = patch_yaml(omp_raw || '', tree, omp, providers['omp'])
+        omp_new = nil if omp_raw.nil? && providers['omp'].nil?
+        pi_new = patch_json(pi_raw, pi, providers['pi'])
+        if action == 'setup'
+          plist = launch_agent
+          new_state = {
+            'owner' => LABEL, 'version' => 2, 'offline' => @offline, 'catalogSync' => true,
+            'executable' => @executable, 'providers' => providers,
+            'binarySHA256' => Digest::SHA256.file(@executable).hexdigest,
+            'plistSHA256' => Digest::SHA256.hexdigest(plist)
+          }
+          changes = { @omp_path => omp_new, @pi_path => pi_new, @plist_path => plist }
+        else
+          new_state = state.merge('providers' => providers)
+          changes = { @omp_path => omp_new, @pi_path => pi_new }
+        end
+        changes[@state_path] = state == new_state ? state_raw : JSON.pretty_generate(new_state) + "\n"
+      else
+        omp_new = patch_yaml(omp_raw || '', tree, omp, nil)
+        pi_new = patch_json(pi_raw, pi, nil)
+        changes = { @omp_path => (omp_raw ? omp_new : nil), @pi_path => (pi_raw ? pi_new : nil),
+                    @plist_path => nil, @state_path => nil }
+      end
+      # Validate all destinations before touching any client configuration.
+      changes.each_key { |path| check_file(path); check_parents(path) }
+      restart = service && (action == 'remove' || state != new_state)
+      if restart
+        # A registered but stopped job has no process to interrupt. Running jobs must
+        # confirm that neither an inference nor a loaded model needs preserving.
+        require_idle(service)
+        launchctl!('bootout', @service)
+        service = nil
+      end
+      changed = apply(changes)
+      unless @offline || action == 'sync'
+        if action == 'setup'
+          launchctl!('enable', @service)
+          launchctl!('bootstrap', @domain, @plist_path) unless service
+        else
+          launchctl!('disable', @service)
+        end
+      end
+      if action == 'setup'
+        puts "Configured OMP and Pi with #{models.length} local models. Existing defaults are unchanged."
+        puts 'Automatic catalog sync is enabled; an empty catalog removes managed provider entries until models return.'
+        puts(@offline ? 'Offline mode: LaunchAgent written but no launchctl calls or server startup performed.' : 'Dedicated coding-agent LaunchAgent is registered. Explicit setup upgrades restart only an unloaded, idle server.')
+        puts 'Select with: omp --model local-ai/<model-id>  or  pi --provider local-ai --model <model-id>' unless models.empty?
+      elsif action == 'sync'
+        puts(changed ? "Synchronized #{models.length} local models. Defaults and running services are unchanged." : 'Managed catalog is unchanged; no files or backups written.')
+      else
+        puts 'Removed managed local-ai providers and LaunchAgent. Private backups are retained.'
+      end
+      puts "Private backups: #{@directory}/backups" unless action == 'sync' && !changed
+    end
+  end
+
+  private
+
+  def fail!(message)
+    raise SetupError, message
+  end
+
+  def validate_state(state)
+    valid = state.is_a?(Hash) && state['owner'] == LABEL && [1, 2].include?(state['version']) && state['offline'] == @offline
+    fail!('Unrecognized setup ownership record.') unless valid
+    valid = state['executable'].is_a?(String) && state['executable'].start_with?('/')
+    valid &&= state['providers'].is_a?(Hash) && state['providers'].keys.sort == %w[omp pi]
+    valid &&= %w[omp pi].all? do |client|
+      provider = state['providers'][client]
+      provider.is_a?(Hash) || (state['version'] == 2 && provider.nil?)
+    end
+    valid &&= %w[binarySHA256 plistSHA256].all? { |key| state[key].is_a?(String) && state[key].match?(/\A[0-9a-f]{64}\z/) }
+    valid &&= state['catalogSync'] == true if state['version'] == 2
+    fail!('Setup ownership record has invalid managed-file metadata.') unless valid
+  end
+
+  def verify_installation(state)
+    @executable = state['executable'] if @offline && !@explicit_executable
+    fail!('Managed executable does not match this installation. Rerun setup explicitly.') unless @executable == state['executable']
+    check_executable
+    fail!('Managed executable has changed. Rerun setup explicitly to upgrade; no configuration changed.') unless Digest::SHA256.file(@executable).hexdigest == state['binarySHA256']
+  end
+
+  def check_directory(path)
+    st = File.lstat(path)
+    fail!("Unsafe directory ownership or permissions: #{path}") unless st.directory? && st.uid == Process.uid && st.mode & 0022 == 0
+  end
+
+  def check_parents(path)
+    directory = File.dirname(path)
+    fail!('Configuration path escaped HOME.') unless directory == @home || directory.start_with?(@home + '/')
+    current = @home
+    directory.delete_prefix(@home).split('/').reject(&:empty?).each do |part|
+      current = File.join(current, part)
+      check_directory(current) if File.exist?(current) || File.symlink?(current)
+    end
+  end
+
+  def ensure_directory(path)
+    check_parents(File.join(path, '.check'))
+    current = @home
+    path.delete_prefix(@home).split('/').reject(&:empty?).each do |part|
+      current = File.join(current, part)
+      Dir.mkdir(current, 0700) unless File.exist?(current) || File.symlink?(current)
+      check_directory(current)
+    end
+  end
+
+  def check_file(path)
+    check_parents(path)
+    return unless File.exist?(path) || File.symlink?(path)
+    st = File.lstat(path)
+    fail!("Unsafe file ownership, links, or permissions: #{path}") unless st.file? && st.uid == Process.uid && st.nlink == 1 && st.mode & 0022 == 0
+  end
+
+  def snapshot(path)
+    check_file(path)
+    @snapshots[path] = File.exist?(path) ? File.binread(path).force_encoding(Encoding::UTF_8) : nil
+  end
+
+  def parse_json(raw, path)
+    JSON.parse(raw)
+  rescue JSON::ParserError, EncodingError
+    fail!("Invalid JSON in #{path}; no configuration contents were printed.")
+  end
+
+  def parse_yaml(raw)
+    stream = Psych.parse_stream(raw)
+    fail!('OMP models.yml must contain at most one YAML document.') if stream.children.length > 1
+    root = stream.children.first && stream.children.first.root
+    validate_yaml_keys(root) if root
+    config = root ? Psych.safe_load(raw, permitted_classes: [], permitted_symbols: [], aliases: true) : {}
+    config = {} if config.nil?
+    [config, root]
+  rescue Psych::Exception, ArgumentError, EncodingError
+    fail!('OMP models.yml cannot be safely parsed; no configuration contents were printed. Custom YAML tags are not supported.')
+  end
+
+  def validate_yaml_keys(node)
+    if node.is_a?(Psych::Nodes::Mapping)
+      keys = node.children.each_slice(2).map(&:first)
+      fail!('OMP models.yml contains complex or duplicate mapping keys.') unless keys.all? { |key| key.is_a?(Psych::Nodes::Scalar) } && keys.map(&:value).uniq.length == keys.length
+    end
+    (node.children || []).each { |child| validate_yaml_keys(child) }
+  end
+
+  def require_idle(service)
+    return unless service.match?(/^\s*pid = \d+\s*$/)
+    http = Net::HTTP.new('127.0.0.1', 11481, nil)
+    http.open_timeout = 2
+    http.read_timeout = 2
+    response = http.get('/health')
+    fail!('Cannot verify dedicated server health; service and configuration were not changed.') unless response.is_a?(Net::HTTPSuccess)
+    health = parse_json(response.body, 'dedicated server health')
+    valid = health.is_a?(Hash) && health['preset'] == 'agents' && [true, false].include?(health['busy']) && [true, false].include?(health['loaded'])
+    fail!('Port 11481 did not identify an agents server; service and configuration were not changed.') unless valid
+    fail!('Dedicated server is busy or has a model loaded. Wait for its 300-second idle unload, then rerun; no processes were stopped or files changed.') if health['busy'] || health['loaded']
+  rescue IOError, SystemCallError, Timeout::Error, Net::HTTPBadResponse
+    fail!('Cannot verify dedicated server health; wait for idle and retry. No processes were stopped or configuration changed.')
+  end
+
+  def validate_config(config, path)
+    fail!("Expected a configuration object in #{path}.") unless config.is_a?(Hash)
+    fail!("Expected a providers object in #{path}.") unless !config.key?('providers') || config['providers'].nil? || config['providers'].is_a?(Hash)
+  end
+
+  def check_executable
+    fail!('Executable must be an absolute path.') unless @executable.start_with?('/')
+    system_bundle = !@offline && @executable == '/Applications/Local AI Manager.app/Contents/MacOS/LocalAIManager'
+    if system_bundle
+      # /Applications is commonly admin-group writable. Reject symlinks, foreign
+      # ownership, and world-writable components without requiring user ownership.
+      directory = '/Applications'
+      ['', 'Local AI Manager.app', 'Contents', 'MacOS'].each do |part|
+        directory = File.join(directory, part) unless part.empty?
+        st = File.lstat(directory)
+        fail!('Unsafe system application bundle ownership or permissions.') unless st.directory? && [0, Process.uid].include?(st.uid) && st.mode & 0002 == 0
+      end
+    else
+      # A build outside the scratch HOME is permitted only in isolated offline mode.
+      check_parents(@executable) unless @offline
+    end
+    st = File.lstat(@executable)
+    owners = system_bundle ? [0, Process.uid] : [Process.uid]
+    writable = system_bundle ? 0002 : 0022
+    fail!('Executable must be a regular, non-symlink executable with safe ownership and permissions.') unless st.file? && owners.include?(st.uid) && st.mode & writable == 0 && File.executable?(@executable)
+  end
+
+  def load_models
+    # Offline mode isolates the destinations, not read-only discovery of the real library.
+    output, _error, status = Open3.capture3(@executable, '--benchmark', 'agents', 'list')
+    fail!('Executable could not list coding-agent models; its output was not printed.') unless status.success?
+    validate_models(parse_json(output, 'coding-agent model catalog'))
+  end
+
+  def validate_models(models)
+    fail!('Coding-agent catalog must be a JSON array.') unless models.is_a?(Array)
+    ids = {}
+    models.map do |model|
+      valid = model.is_a?(Hash) && %w[id name engine].all? { |key| model[key].is_a?(String) && !model[key].empty? && !model[key].match?(/[[:cntrl:]]/) }
+      valid &&= [true, false].include?(model['reasoning'])
+      valid &&= %w[contextWindow maxTokens].all? { |key| model[key].is_a?(Integer) && model[key] > 0 }
+      valid &&= model['maxTokens'] <= model['contextWindow']
+      fail!('Invalid coding-agent model catalog entry.') unless valid
+      fail!('Duplicate coding-agent model IDs.') if ids.key?(model['id'])
+      ids[model['id']] = true
+      model.select { |key, _| %w[id name contextWindow maxTokens reasoning].include?(key) }.merge(
+        'input' => ['text'], 'cost' => { 'input' => 0, 'output' => 0, 'cacheRead' => 0, 'cacheWrite' => 0 }, 'compat' => COMPAT
+      )
+    end
+  end
+
+  def managed_providers(models)
+    # Empty custom model lists may trigger client discovery/fallback. Remove only
+    # our entries, keeping nil ownership records so later sync can safely re-add.
+    return { 'omp' => nil, 'pi' => nil } if models.empty?
+    common = { 'api' => 'openai-completions', 'baseUrl' => URL, 'compat' => COMPAT, 'models' => models }
+    {
+      'omp' => common.merge('auth' => 'none', 'authHeader' => false),
+      'pi' => common.merge('apiKey' => 'local-ai-no-secret', 'authHeader' => false)
+    }
+  end
+
+  def pair(mapping, key)
+    return nil unless mapping.is_a?(Psych::Nodes::Mapping)
+    mapping.children.each_slice(2).find { |key_node, _| key_node.value == key }
+  end
+
+  def offset(raw, node, ending = false)
+    line = ending ? node.end_line : node.start_line
+    column = ending ? node.end_column : node.start_column
+    lines = raw.lines
+    # Psych columns count characters, not UTF-8 bytes.
+    lines.take(line).join.length + (lines[line] || '')[0, column].length
+  end
+
+  def insert_mapping(raw, mapping, key, value)
+    if mapping.style == Psych::Nodes::Mapping::FLOW
+      at = offset(raw, mapping, true) - 1
+      addition = (mapping.children.empty? ? '' : ', ') + JSON.generate(key) + ': ' + JSON.generate(value)
+      return raw[0...at] + addition + raw[at..-1]
+    end
+    at = offset(raw, mapping, true)
+    indent = mapping.start_column
+    # Block nodes end at the next sibling, or at EOF (possibly without a newline).
+    prefix = raw[0...at]
+    prefix += "\n" unless prefix.empty? || prefix.end_with?("\n")
+    prefix + (' ' * indent) + key + ': ' + JSON.generate(value) + "\n" + raw[at..-1].to_s
+  end
+
+  def yaml_comments(raw, root, from, to)
+    return [] unless raw[from...to].include?('#')
+    scalars = []
+    visit = lambda do |node|
+      if node.is_a?(Psych::Nodes::Scalar)
+        scalars << [offset(raw, node), offset(raw, node, true)]
+      else
+        (node.children || []).each { |child| visit.call(child) }
+      end
+    end
+    visit.call(root)
+    comments = []
+    line_start = from
+    raw[from...to].each_line do |line|
+      line.each_char.with_index do |char, column|
+        position = line_start + column
+        next unless char == '#' && (position.zero? || raw[position - 1].match?(/[\s\[\]{},]/))
+        next if scalars.any? { |first, last| position >= first && position < last }
+        comments << line[column..-1].sub(/\r?\n\z/, '')
+        break
+      end
+      line_start += line.length
+    end
+    comments
+  end
+
+  def patch_yaml(raw, root, config, provider)
+    existing = (config['providers'] || {})[PROVIDER]
+    return raw if existing == provider
+    providers_pair = pair(root, 'providers')
+    provider_pair = providers_pair && pair(providers_pair[1], PROVIDER)
+    if provider_pair
+      key_node, value_node = provider_pair
+      from = offset(raw, provider ? value_node : key_node)
+      to = offset(raw, value_node, true)
+      if !provider && providers_pair[1].style == Psych::Nodes::Mapping::FLOW
+        mapping = providers_pair[1]
+        pairs = mapping.children.each_slice(2).to_a
+        index = pairs.index(provider_pair)
+        if pairs.length == 1
+          replacement = ''
+        elsif index < pairs.length - 1
+          to = offset(raw, pairs[index + 1][0])
+          replacement = ''
+        else
+          from = offset(raw, pairs[index - 1][1], true)
+          replacement = ''
+        end
+      else
+        replacement = provider ? JSON.generate(provider) : (config['providers'].length == 1 ? '{}' : '')
+      end
+      comments = yaml_comments(raw, root, from, to)
+      unless comments.empty?
+        indent = ' ' * (key_node.start_column + (provider ? 2 : 0))
+        replacement = ' ' + comments.join("\n" + indent) + "\n" + indent + replacement
+      end
+      # A block-style value can include the newline/indent before its next sibling.
+      trailing_space = raw[from...to][/[\t \r\n]+\z/]
+      replacement += trailing_space if trailing_space && trailing_space.include?("\n")
+      result = raw[0...from] + replacement + raw[to..-1].to_s
+    elsif provider
+      if providers_pair && providers_pair[1].is_a?(Psych::Nodes::Mapping)
+        result = insert_mapping(raw, providers_pair[1], PROVIDER, provider)
+      elsif providers_pair
+        value = providers_pair[1]
+        from = offset(raw, value)
+        to = offset(raw, value, true)
+        result = raw[0...from] + ' ' + JSON.generate({ PROVIDER => provider }) + raw[to..-1].to_s
+      elsif root.is_a?(Psych::Nodes::Mapping)
+        result = insert_mapping(raw, root, 'providers', { PROVIDER => provider })
+      elsif root
+        from = offset(raw, root)
+        to = offset(raw, root, true)
+        result = raw[0...from] + 'providers: ' + JSON.generate({ PROVIDER => provider }) + "\n" + raw[to..-1].to_s
+      else
+        result = raw + (raw.empty? || raw.end_with?("\n") ? '' : "\n") + 'providers: ' + JSON.generate({ PROVIDER => provider }) + "\n"
+      end
+    else
+      return raw
+    end
+    parsed, = parse_yaml(result)
+    expected = config.merge('providers' => (config['providers'] || {}).dup)
+    provider ? expected['providers'][PROVIDER] = provider : expected['providers'].delete(PROVIDER)
+    fail!('Could not preserve OMP configuration structure; no changes made.') unless parsed == expected
+    result
+  end
+
+  def patch_json(raw, config, provider)
+    return raw if (config['providers'] || {})[PROVIDER] == provider
+    result = config.merge('providers' => (config['providers'] || {}).dup)
+    provider ? result['providers'][PROVIDER] = provider : result['providers'].delete(PROVIDER)
+    JSON.pretty_generate(result) + "\n"
+  end
+
+  def launch_agent
+    args = [@executable, '--benchmark', 'agents', 'serve']
+    strings = args.map { |arg| "      <string>#{CGI.escapeHTML(arg)}</string>" }.join("\n")
+    <<~PLIST
+      <?xml version="1.0" encoding="UTF-8"?>
+      <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+      <plist version="1.0">
+      <dict>
+        <key>Label</key><string>#{LABEL}</string>
+        <key>ProgramArguments</key>
+        <array>
+      #{strings}
+        </array>
+        <key>RunAtLoad</key><true/>
+        <key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>
+        <key>Umask</key><integer>63</integer>
+      </dict>
+      </plist>
+    PLIST
+  end
+
+  def inspect_service
+    output, _error, status = Open3.capture3('/bin/launchctl', 'print', @service)
+    return output if status.success?
+    # launchctl uses 113 for a missing service; other failures must not look like absence.
+    return nil if status.exitstatus == 113
+    fail!('Cannot inspect the user LaunchAgent domain. Run this from your logged-in macOS user session.')
+  end
+
+  def verify_service(output, state)
+    path_ok = output.lines.any? { |line| line.strip == "path = #{@plist_path}" }
+    program_ok = output.lines.any? { |line| line.strip == "program = #{state['executable']}" }
+    fail!('Loaded LaunchAgent does not match the managed service; it was not touched.') unless path_ok && program_ok
+  end
+
+  def launchctl!(*args)
+    _output, _error, status = Open3.capture3('/bin/launchctl', *args)
+    fail!('launchctl could not update the dedicated service. Configuration is saved; rerun setup/remove from your logged-in user session.') unless status.success?
+  end
+
+  def atomic_write(path, content)
+    ensure_directory(File.dirname(path))
+    Tempfile.create(['.configure-agents-', '.tmp'], File.dirname(path)) do |file|
+      file.chmod(0600)
+      file.write(content)
+      file.flush
+      file.fsync
+      check_file(path)
+      File.rename(file.path, path)
+    end
+  end
+
+  def apply(changes)
+    changes = changes.reject { |path, content| @snapshots[path] == content }
+    return false if changes.empty?
+    verify_snapshots
+    backups = File.join(@directory, 'backups')
+    ensure_directory(backups)
+    File.chmod(0700, @directory)
+    File.chmod(0700, backups)
+    changes.each_key do |path|
+      next unless @snapshots[path]
+      Tempfile.create([File.basename(path) + '-', '.bak'], backups) do |backup|
+        backup.chmod(0600)
+        backup.write(@snapshots[path])
+        backup.flush
+        backup.fsync
+        File.rename(backup.path, backup.path + '.saved')
+      end
+    end
+    staged = {}
+    applied = []
+    begin
+      # Prepare every replacement before committing any destination. Each rename
+      # is atomic; a failed commit restores already-renamed files from snapshots.
+      changes.each do |path, content|
+        next if content.nil?
+        ensure_directory(File.dirname(path))
+        file = Tempfile.create(['.configure-agents-', '.tmp'], File.dirname(path))
+        staged[path] = file
+        file.chmod(0600)
+        file.write(content)
+        file.flush
+        file.fsync
+      end
+      verify_snapshots
+      changes.each do |path, content|
+        content.nil? ? (File.unlink(path) if File.exist?(path)) : File.rename(staged.fetch(path).path, path)
+        applied << path
+      end
+    rescue StandardError
+      applied.reverse_each do |path|
+        original = @snapshots[path]
+        original.nil? ? (File.unlink(path) if File.exist?(path)) : atomic_write(path, original)
+      end
+      raise
+    ensure
+      staged.each_value do |file|
+        file.close
+        File.unlink(file.path) if File.exist?(file.path)
+      end
+    end
+    true
+  end
+
+  def verify_snapshots
+    @snapshots.each do |path, expected|
+      check_file(path)
+      current = File.exist?(path) ? File.binread(path).force_encoding(Encoding::UTF_8) : nil
+      fail!('A managed file changed during configuration; retry without concurrent edits.') unless current == expected
+    end
+  end
+end
+
+options = {}
+parser = OptionParser.new do |opts|
+  opts.banner = <<~USAGE
+    Usage: configure-agents setup|remove|sync [options]
+
+    setup opts in, migrates previous setup, and explicitly upgrades the dedicated LaunchAgent.
+    remove preserves other providers/defaults; setup/remove refuse busy or loaded servers.
+    sync accepts the --benchmark agents list JSON array on stdin after explicit setup.
+    It changes only managed providers/state, never launchctl, the plist, or user defaults.
+    Empty catalogs remove managed provider entries; later catalogs re-add them.
+    No models are downloaded. The installed app must already exist.
+
+    Isolated offline examples (no launchctl, no server startup):
+      configure-agents setup --offline --home /path/to/scratch-home --executable /path/to/build/LocalAIManager
+      configure-agents sync --offline --home /path/to/scratch-home < catalog.json
+      configure-agents remove --offline --home /path/to/scratch-home
+
+  USAGE
+  opts.on('--offline', 'Use scratch configuration only; never invoke launchctl') { options[:offline] = true }
+  opts.on('--home PATH', 'Existing scratch HOME; requires --offline') { |value| options[:home] = value }
+  opts.on('--executable PATH', 'Offline setup build; sync defaults to the recorded executable') { |value| options[:executable] = value }
+  opts.on('-h', '--help', 'Show usage without reading configuration') { puts opts; exit }
+end
+
+begin
+  parser.parse!
+  action = ARGV.shift
+  raise SetupError, parser.to_s unless %w[setup remove sync].include?(action) && ARGV.empty?
+  raise SetupError, '--home and --executable are permitted only with --offline.' if !options[:offline] && (options[:home] || options[:executable])
+  raise SetupError, 'Offline mode requires an explicit existing scratch --home.' if options[:offline] && !options[:home]
+  raise SetupError, 'Offline setup requires --executable pointing to an existing build.' if options[:offline] && action == 'setup' && !options[:executable]
+  home = File.expand_path(options[:home] || ENV.fetch('HOME'))
+  if options[:offline]
+    real_home = File.realpath(Etc.getpwuid.dir)
+    raise SetupError, 'Offline HOME must not be your actual user HOME or a parent of it.' if real_home == File.realpath(home) || real_home.start_with?(File.realpath(home) + '/')
+  else
+    raise SetupError, 'HOME must match the current macOS user; use --offline --home for a scratch directory.' unless File.realpath(home) == File.realpath(Etc.getpwuid.dir)
+  end
+  raise SetupError, 'Do not run configure-agents as root or through sudo.' if Process.uid.zero? || ENV.key?('SUDO_UID')
+  AgentSetup.new(home, options[:executable], !!options[:offline]).run(action)
+rescue SetupError, OptionParser::ParseError => error
+  warn "configure-agents: #{error.message}"
+  exit 1
+rescue SystemCallError, IOError, KeyError, TypeError, EncodingError => error
+  # Parser and system errors can contain config fragments; never print their raw messages.
+  warn "configure-agents: #{error.class}: unable to access or update setup files safely. Check paths, ownership, and permissions."
+  exit 1
+end

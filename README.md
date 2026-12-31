@@ -9,7 +9,8 @@
   <strong><a href="https://github.com/Inselite/local-ai-manager/releases/latest">Download for Mac</a></strong> &nbsp;·&nbsp;
   <a href="docs/guide.md">User guide</a> &nbsp;·&nbsp;
   <a href="docs/guide.md#local-inference-benchmarks">Benchmarks</a> &nbsp;·&nbsp;
-  <a href="docs/guide.md#local-chat-api">Local API</a>
+  <a href="docs/guide.md#local-chat-api">Local API</a> &nbsp;·&nbsp;
+  <a href="docs/guide.md#omp-and-pi">OMP and Pi</a>
 </p>
 
 ![The Running window in dark mode and the compact menu-bar panel in light mode, showing model memory, active models and Quick Load](docs/running.png)
@@ -51,11 +52,19 @@ For example, to test Qwen4 looping with a compatible checkpoint and both adapter
 
 [Model enhancements](docs/guide.md#model-enhancements) · [Scoring and memory checks](docs/guide.md#choosing-a-measured-configuration) · [Command-line examples](docs/guide.md#local-inference-benchmarks)
 
+## Code with OMP or Pi
+
+Open **Running → Coding Agent…**, pick **OMP** or **Pi**, select a local model and choose your project folder. **Open in Terminal** starts the agent there. The first prompt loads the weights; five idle minutes release them.
+
+Enable **local-ai** once to keep both clients’ model lists in sync with compatible checkpoints on your Mac. Your defaults stay unchanged. Prefer an existing terminal? Use `/model` and search for `local-ai`. [Setup, CLI examples and removal](docs/guide.md#omp-and-pi)
+
 ## Privacy and local access
 
 Benchmark history stays on your Mac and doesn’t store prompts or answers. Turn off **Settings → Include Hugging Face in searches** to keep library searches local. Downloads, engine updates and configured remote servers use the network.
 
 The optional [local chat API](docs/guide.md#local-chat-api) listens on `127.0.0.1`. Any local process can use it without a password while it’s running. Stop it from **Running** when you’re done.
+
+Coding agents use a separate, optional login service at `127.0.0.1:11481`. Any local app can use it without authentication. The agent runs tools with your permissions; only open projects you trust.
 
 ## Build from source
 

@@ -86,8 +86,12 @@ enum ServingHTTP {
             }
             guard let host = fields["host"]?.lowercased(),
                   host == "127.0.0.1:\(port)" || host == "localhost:\(port)" else { throw Rejection() }
+            // Node's native fetch sends a lone Sec-Fetch-Mode: cors. Browser
+            // requests also carry Origin or other Fetch Metadata; reject those.
             guard fields["origin"] == nil, fields["referer"] == nil, fields["cookie"] == nil,
-                  !fields.keys.contains(where: { $0.hasPrefix("sec-fetch-") }) else { throw Rejection(403) }
+                  !fields.contains(where: { key, value in
+                      key.hasPrefix("sec-fetch-") && !(key == "sec-fetch-mode" && value == "cors")
+                  }) else { throw Rejection(403) }
             guard fields["transfer-encoding"] == nil, fields["upgrade"] == nil,
                   fields["trailer"] == nil, fields["proxy-connection"] == nil else { throw Rejection() }
             guard fields["expect"] == nil else { throw Rejection(417) }

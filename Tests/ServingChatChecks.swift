@@ -60,6 +60,7 @@ enum ServingChatChecks {
     static func run() async throws {
         try clientValidation()
         try toolAndSchemaTranscripts()
+        try await agentCompaction()
         try await selectedBudgetAndOrigin()
         try await privateIdentityAndResponseFiltering()
         try await incrementalUnicodeAndTools()
@@ -144,6 +145,41 @@ enum ServingChatChecks {
         for _ in 0..<34 { nested = ["type": "array", "items": nested] }
         bad["response_format"] = ["type": "json_schema", "json_schema": ["name": "result", "schema": nested]]
         try invalid(bad)
+    }
+    private static func agentCompaction() async throws {
+        var body = request
+        body["chat_template_kwargs"] = ["preserve_thinking": true]
+        body["reasoning_effort"] = "minimal"
+        let disabled = try ServingChat(encoded(body), agent: true)
+        try require(disabled.thinking == .off, "OMP off was interpreted as forced thinking")
+        var override = body
+        override["chat_template_kwargs"] = ["preserve_thinking": true, "enable_thinking": true]
+        do {
+            _ = try ServingChat(encoded(override), agent: true)
+            throw ServingChatCheckFailure(message: "Agent could override the local launch template")
+        } catch ServingError.invalid { }
+        body["reasoning_effort"] = "medium"
+        body["max_completion_tokens"] = 8192
+        body["messages"] = [["role": "assistant", "reasoning_content": "private", "content": "Done"],
+                            ["role": "user", "content": "Summarize"]]
+        try invalid(body)
+        let fixture = ServingChatFixture(chunks: [Data("context length exceeded: /private/model".utf8)], status: 400)
+        let chat = try ServingChat(encoded(body), transport: fixture, agent: true)
+        let settings = BenchmarkSuite.Settings(maxTokens: 2048, thinking: chat.thinking)
+        let upstream = try chat.request(profile: profile, modelID: "default_model", settings: settings)
+        let sent = try JSONSerialization.jsonObject(with: upstream.httpBody!) as! [String: Any]
+        let messages = sent["messages"] as! [[String: Any]]
+        try require(sent["max_tokens"] as? Int == 2048 && sent["reasoning_effort"] as? String == "low"
+                    && messages[0]["reasoning_content"] == nil && messages[0]["content"] as? String == "Done",
+                    "Agent summary exceeded the launch budget or replayed reasoning")
+        do {
+            try await chat.send(profile: profile, modelID: "default_model", settings: settings) { _, _, _ in
+                throw ServingChatCheckFailure(message: "Engine error forwarded to client")
+            }
+            throw ServingChatCheckFailure(message: "Failed to signal context overflow")
+        } catch ServingError.invalid(let reason) {
+            try require(reason.contains("context length") && !reason.contains("private"), "Unsafe overflow response")
+        }
     }
     private static func upstream(_ action: () async throws -> Void) async throws {
         do { try await action() }

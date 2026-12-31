@@ -86,7 +86,7 @@ enum BenchmarkCommand {
             loops = c.loopOverride
         }
 
-        init(_ args: [String]) throws {
+        init(_ args: [String], agent: Bool = false) throws {
             guard args.count >= 2, let engine = RuntimeID(rawValue: args[0]),
                   [.ollama, .llamaCPP, .mlx, .splash, .rapidMLX].contains(engine) else { throw RuntimeError(usage) }
             self.engine = engine
@@ -117,7 +117,7 @@ enum BenchmarkCommand {
             if track == .retrieval && context < 65_536 + maxTokens {
                 throw RuntimeError("Retrieval needs the full 65536-token prompt plus the requested output budget.")
             }
-            if track != .retrieval && context > 16_384 {
+            if !agent && track != .retrieval && context > 16_384 {
                 throw RuntimeError("Contexts over 16384 are reserved for the retrieval suite.")
             }
             executable = values["--executable"].map(AppPaths.expand)
@@ -175,6 +175,15 @@ enum BenchmarkCommand {
         let history = BenchmarkHistory(directory: URL(fileURLWithPath: AppPaths.stateDir))
         switch args.first {
         case "list" where args.count == 1: return try BenchmarkHistory.encode(BenchmarkModel.candidates())
+        case "agents":
+            switch Array(args.dropFirst()) {
+            case ["list"]: return try await BenchmarkHistory.encode(AgentModel.discover())
+            case ["serve"]:
+                let catalog = try await AgentModel.discover()
+                try await ServingSession.run(workload: "coding", options: ["--port": "11481"], history: history, agents: catalog)
+                return Data()
+            default: throw RuntimeError("Usage: --benchmark agents list|serve")
+            }
         case "runtime": return try await LlamaBuild.command(Array(args.dropFirst()), history: history)
         case "adapter" where args.count == 3:
             guard let n = Int(args[2]), [2, 3].contains(n) else { throw RuntimeError(usage) }

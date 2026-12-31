@@ -92,6 +92,14 @@ enum BenchmarkInspector {
         var result = try metadata(family: family, config: config, quantization: quant, bytes: UInt64(size),
                                   variant: variant(identity), identity: identity)
         result.attentionLayers = attentionLayers
+        // Qwen3.5-family hybrids allocate token KV only at the declared
+        // full-attention interval. Count every appended prediction head too.
+        if family == "qwen35", result.architecture == .hybrid, let count = result.layers,
+           let interval = try integer(config, ["full_attention_interval"], allowZero: false), interval <= count {
+            let extra = try integer(config, ["nextn_predict_layers"], allowZero: true) ?? 0
+            guard extra < count else { throw RuntimeError("Invalid prediction layer count.") }
+            result.attentionLayers = (count - extra - 1) / interval + 1 + extra
+        }
         if family == "qwen4exp", result.layers == 41,
            try integer(config, ["nextn_predict_layers"], allowZero: true) == 1 {
             result.hasNextTokenHead = true
