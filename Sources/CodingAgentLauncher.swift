@@ -113,19 +113,42 @@ enum CodingAgentLauncher {
         guard let terminal = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.apple.Terminal") else {
             throw RuntimeError("Terminal is unavailable on this Mac.")
         }
+        try await apply(model, enable: enable)
+        try Task.checkCancellation()
+        try await openTerminal(script: script, terminal: terminal)
+    }
+
+    static func apply(_ model: AgentModel, enable: Bool) async throws {
+        guard !LibraryStore.readOnly else { throw RuntimeError("This instance is read-only.") }
         try await prepareService(enable: enable)
+        let previous = try AgentChoice.read()[model.key] ?? AgentChoice()
+        try model.choice.save(key: model.key)
+        do {
+            try await waitForModel(model.id)
+        } catch {
+            if previous != model.choice {
+                try previous.save(key: model.key)
+                _ = try? await refresh()
+            }
+            throw error
+        }
+    }
+
+    private static func waitForModel(_ id: String) async throws {
         // A newly bootstrapped login job may still be scanning the library.
         let deadline = ContinuousClock.now.advanced(by: .seconds(12))
         while true {
             do {
                 let ids = try await refresh()
-                guard ids.contains(model.id) else { throw RuntimeError("The selected model changed. Reopen Coding Agent and select it again.") }
+                guard ids.contains(id) else { throw RuntimeError("The selected model or preset changed. Refresh and select it again.") }
                 break
             } catch let error as URLError where error.code == .cannotConnectToHost && ContinuousClock.now < deadline {
                 try await Task.sleep(for: .milliseconds(200))
             }
         }
-        try Task.checkCancellation()
+    }
+
+    @MainActor private static func openTerminal(script: String, terminal: URL) async throws {
         let file = FileManager.default.temporaryDirectory.appendingPathComponent("Local-AI-\(UUID().uuidString).command")
         try Data(script.utf8).write(to: file, options: .withoutOverwriting)
         do {

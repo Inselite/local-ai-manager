@@ -369,9 +369,22 @@ Text chat only. The selected configuration sets the output limit and reasoning p
 
 ### OMP and Pi
 
-1. Install **Local AI Manager.app** in `/Applications` or `~/Applications`. Install [OMP](https://github.com/can1357/oh-my-pi) or [Pi Coding Agent](https://github.com/badlogic/pi-mono/tree/main/packages/coding-agent) separately. The launcher checks `~/.local/bin`, `~/.bun/bin`, `/opt/homebrew/bin` and `/usr/local/bin`.
-2. Open **Running → Coding Agent…** or **Model Library → ⋯ → Open in Coding Agent…**. Pick the client, checkpoint, reasoning level if supported, and a trusted project folder.
+1. Install **Local AI Manager.app** in `/Applications` or `~/Applications`. Install [OMP](https://github.com/can1357/oh-my-pi) or [Pi Coding Agent](https://github.com/earendil-works/pi/tree/main/packages/coding-agent) separately. The launcher checks `~/.local/bin`, `~/.bun/bin`, `/opt/homebrew/bin` and `/usr/local/bin`.
+2. Open **Running → Coding Agent…** or **Model Library → ⋯ → Open in Coding Agent…**. Pick the client, checkpoint, preset, reasoning level if supported, and a trusted project folder.
 3. On first use, select **Enable local-ai for OMP and Pi**, then **Open in Terminal**. The app remembers your selections without changing either client’s defaults.
+
+**Which settings will run?** The launcher previews the next configuration. **Save Preset** updates that checkpoint in both clients without opening Terminal. **Open in Terminal** also saves it. Model IDs include the engine and preset. After upgrading from 0.12 or changing a preset, reopen `/model` and select the new ID. Update any commands that used the old ID.
+
+| Preset | Selection for this checkpoint |
+| --- | --- |
+| Best Performance | Fastest passing median Swift and Python time. Shows **Default** if no coding benchmark qualifies. |
+| Memory Saver | Lowest required memory, accounting for measured peaks. Without qualifying results, caps the agent context at 16,384 tokens. |
+| Best Quality | Most additional fully passed tasks, then reliability, repeat passes and speed. Requires passing coding evidence. |
+| Custom | Choose a supported engine, context and reasoning. Dory2 offers loop counts. Compatible Qwen4 builds expose memory, KV cache, DFlash2 or MTP and installed loop adapters. |
+
+Automatic presets use passing coding measurements for the same weights, installed runtime, Mac and OS. The service keeps the larger coding-agent context and reply allowance rather than silently shrinking them to a short benchmark. **Adapted** means the benchmark verified the underlying configuration, not the current window, output limit or reasoning combination. The client can request a different reasoning level. Memory is rechecked at load time.
+
+**What is running now?** Open **Coding Agent → Live Inference**. Both clients share one service. The panel reads the active engine, version, context, reasoning, cache, speculation, loops and memory once a second. Speed is the last measured output rate, using engine decode timing when available, otherwise completion tokens divided by request time. A dash means no valid sample yet. Changing a preset does not restart an active generation.
 
 The login service scans for compatible local models at startup and about every three minutes, even with the manager closed. Launching from the manager also refreshes both lists. Adding or removing a supported checkpoint or engine needs no manual setup. If the last compatible model goes away, the managed entries disappear until one returns. This does **not** download weights or upgrade either CLI.
 
@@ -392,7 +405,7 @@ omp --offline --model local-ai/ID
 pi --offline --model local-ai/ID
 ```
 
-The first prompt loads the selected weights. Switching checkpoints releases the old server first. Only one request runs at a time; wait for it to finish before sending work from another client. No cloud model is substituted. Unlike **Automatic**, this is your explicit choice, not a benchmark recommendation. A listed model may still need more free memory, a compatible runtime or a better tool template. Embeddings and drafts are not coding models.
+The first prompt loads the selected weights. Switching checkpoints releases the old server first. Only one request runs at a time; wait for it to finish before sending work from another client. No other checkpoint or cloud model is substituted. A listed model may still need more free memory, a compatible runtime or a better tool template. Embeddings and drafts are not coding models.
 
 The provider advertises each model’s context window and a 2,048-token reply budget. Use `/compact` before a long conversation fills the window. Thinking controls depend on the model: medium maps to low, and Muse requires reasoning even when off is requested. The client runs tools with your permissions. Review proposed edits and commands, especially when trying an unfamiliar model. `--offline` is not a network sandbox.
 

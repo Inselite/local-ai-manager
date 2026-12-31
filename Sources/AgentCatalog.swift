@@ -4,35 +4,141 @@ import Foundation
 
 /// Public aliases are selections from the local inventory, never paths accepted from a client.
 struct AgentModel: Encodable, Sendable {
-    let id: String
-    let name: String
-    let contextWindow: Int
-    let maxTokens: Int
+    let key: String
+    let label: String
+    var tuning: AgentTuning
+    var choice: AgentChoice
+    let winners: [AgentPreset: BenchmarkRecommendation.Option]
+    var expected: BenchmarkRecommendation.Option? { winners[choice.preset] }
+    var presetName: String {
+        choice.preset == .performance && expected == nil ? "Default" : choice.preset.title
+    }
+    var engine: String { tuning.engine.rawValue }
+    var contextWindow: Int { tuning.context }
+    var maxTokens: Int { min(2048, contextWindow - 1536) }
+    var id: String {
+        // OMP displays IDs, whereas Pi displays names. Keep the unique suffix
+        // and stay inside the 64-byte chat alias limit in both clients.
+        let preset = presetName == "Default" ? "default" : choice.preset.rawValue
+        let prefix = "\(engine)-\(preset)-"
+        return prefix + String(key.dropLast(9).prefix(64 - prefix.utf8.count - 9)) + String(key.suffix(9))
+    }
+    var name: String { "\(engine) · \(presetName) · \(label)" }
     let reasoning: Bool
-    let engine: String
     let libraryKey: String
 
     // A replacement under the same tag must not reuse the previous resident.
-    var launchIdentity: [String] {
-        [binding.pin.fingerprint, draft?.fingerprint ?? "", engine, installation, executable ?? ""]
+    struct Identity: Equatable, Sendable {
+        let pin: String
+        let draft: String?
+        let installation: String
+        let executable: String?
+        let tuning: AgentTuning
+        let build: String?
+    }
+    var launchIdentity: Identity {
+        Identity(pin: binding.pin.fingerprint, draft: draft?.fingerprint, installation: route.installation,
+                 executable: route.executable, tuning: tuning, build: expected?.configuration.executableSHA256)
     }
 
     private let binding: Binding
-    private let metadata: BenchmarkMetadata
-    private let draft: Pin?
-    private let executable: String?
-    private let installation: String
-    private let memory: BenchmarkMemoryMode
-
-    private enum CodingKeys: String, CodingKey {
-        case id, name, contextWindow, maxTokens, reasoning, engine
+    let metadata: BenchmarkMetadata
+    private struct Route: Sendable {
+        let engine: RuntimeID
+        let executable: String?
+        let installation: String
+    }
+    private let routes: [Route]
+    private let localDraft: Pin?
+    private var draft: Pin? { tuning.engine == .splash ? localDraft : nil }
+    private var route: Route { routes.first { $0.engine == tuning.engine }! }
+    var engines: [RuntimeID] { routes.map(\.engine) }
+    var maximumContext: Int { min(metadata.family == "qwen35" ? 24_576 : 32_768, metadata.contextLimit ?? 32_768) }
+    var requiresThinking: Bool { Self.isMuse(metadata.family) }
+    var installedLoops: [ModelEnhancement.Loop] {
+        [.off, .two, .three].filter { loop in loop.passes.map { LoopAdapterStore().installed($0) } ?? true }
     }
 
-    // Splash's minimum expert store depends on the checkpoint's tensor
-    // packing. The AD Q4 layout alone requires 3,169 MiB.
-    private static let expertCacheMiB = 4096
+    func encode(to encoder: Encoder) throws {
+        struct Listing: Encodable {
+            let id, name, engine, preset, evidence: String
+            let contextWindow, maxTokens: Int
+            let reasoning: Bool
+        }
+        try Listing(id: id, name: name, engine: engine, preset: presetName, evidence: evidence(thinking: tuning.thinking),
+                    contextWindow: contextWindow, maxTokens: maxTokens, reasoning: reasoning).encode(to: encoder)
+    }
+
+    func evidence(thinking: BenchmarkSuite.Thinking) -> String {
+        guard let c = expected?.configuration else {
+            if choice.preset == .custom { return "Custom settings · not benchmark verified" }
+            return choice.preset == .memory ? "Reduced context · no qualifying coding benchmark" : "Default profile · no qualifying coding benchmark"
+        }
+        if c.context == tuning.context && c.settings?.maxTokens == maxTokens && c.settings?.thinking == thinking {
+            return "Verified coding benchmark · exact settings"
+        }
+        return "Adapted from coding benchmark · \(c.context) context, \(c.settings?.maxTokens ?? 0) output, reasoning \(c.settings?.thinking.rawValue ?? "off")"
+    }
+
+    func defaults(for engine: RuntimeID) -> AgentTuning {
+        var value = AgentTuning(engine: engine, context: maximumContext)
+        if engine == .splash { value.memory = .streamed; value.speculation = .dflash2 }
+        if reasoning { value.thinking = .low }
+        return value
+    }
+
+    func applying(_ newChoice: AgentChoice) throws -> Self {
+        var copy = self
+        copy.choice = newChoice
+        var value = defaults(for: routes[0].engine)
+        if newChoice.preset == .custom {
+            guard let custom = newChoice.custom, engines.contains(custom.engine),
+                  (2048...maximumContext).contains(custom.context), custom.memory.supports(custom.engine),
+                  custom.memory != .mapped || (metadata.embeddingTableBytes ?? 0) > 1 << 30,
+                  custom.memory != .streamed || (BenchmarkMemoryPlan.expertRange.contains(custom.expertMiB) &&
+                      UInt64(custom.expertMiB) << 20 < (metadata.routedExpertBytes ?? 0)),
+                  custom.doryLoops.map({ metadata.family == "dory2" && (1...4).contains($0) }) ?? true,
+                  reasoning || custom.thinking == .off, !requiresThinking || custom.thinking != .off else {
+                throw RuntimeError("The saved custom settings aren’t supported by this checkpoint or engine.")
+            }
+            if metadata.isQwen4GGUF {
+                let enhancement = ModelEnhancement(loop: custom.loop, speculation: custom.speculation, kv: custom.kv,
+                    adapterSHA256: try custom.loop.passes.map { try LoopAdapterStore.digest($0) })
+                try enhancement.validateEngine(custom.engine)
+                guard (custom.speculation != .mtp || metadata.hasNextTokenHead == true),
+                      custom.loop == .off || installedLoops.contains(custom.loop) else {
+                    throw RuntimeError("The selected prediction head or loop adapter is unavailable.")
+                }
+            } else if custom.loop != .off || custom.kv != .auto || custom.speculation != .off || custom.memory != .standard {
+                throw RuntimeError("This checkpoint does not support Qwen4 enhancements.")
+            }
+            value = custom
+        } else if let c = copy.expected?.configuration, let settings = c.settings {
+            value = defaults(for: c.engine)
+            value.thinking = settings.thinking
+            value.memory = c.memoryMode
+            value.expertMiB = c.expertCacheMiB ?? BenchmarkMemoryPlan.defaultExpertMiB
+            value.doryLoops = c.loopOverride
+            if let enhancement = settings.enhancement {
+                value.kv = enhancement.kv
+                value.loop = enhancement.loop
+                value.speculation = enhancement.speculation
+            }
+        } else if newChoice.preset == .memory {
+            value.context = min(value.context, 16_384)
+        } else if newChoice.preset == .quality {
+            throw RuntimeError("Best Quality needs a passing coding benchmark for this checkpoint.")
+        }
+        if reasoning, let thinking = newChoice.thinking, !requiresThinking || thinking != .off {
+            value.thinking = thinking
+        }
+        copy.tuning = value
+        return copy
+    }
 
     static func discover() async throws -> [AgentModel] {
+        let choices = try AgentChoice.read()
+        let ranking = try await AgentRanking.discover()
         let installations = BenchmarkServer.installations()
         let types = textModelTypes(installations)
         let library = LibraryScanner.scan { type, vision in
@@ -57,7 +163,7 @@ struct AgentModel: Encodable, Sendable {
                               causalSnapshot(selection.source) else { continue }
                     }
                     let canSplash = metadata.isQwen4GGUF && localDraft != nil
-                    var chosen: (RuntimeID, BenchmarkServer.Launcher)?
+                    var routes: [Route] = []
                     let engines: [RuntimeID] = selection.directory ? [.mlx] : (canSplash ? [.splash, .llamaCPP] : [.llamaCPP])
                     for engine in engines {
                         let key = engine.rawValue + "|" + (metadata.family == "dory2" ? "dory" : "standard")
@@ -71,59 +177,57 @@ struct AgentModel: Encodable, Sendable {
                         guard let launcher = launchers[key] else { continue }
                         if engine == .splash {
                             guard let version = launcher.version, !EngineScanner.isNewer("1.9.3", than: version),
-                                  (metadata.routedExpertBytes ?? 0) > UInt64(expertCacheMiB) << 20 else { continue }
+                                  (metadata.routedExpertBytes ?? 0) > UInt64(BenchmarkMemoryPlan.defaultExpertMiB) << 20 else { continue }
                         }
                         if engine == .llamaCPP && metadata.family == "dory2" && launcher.llamaBuild != .dory { continue }
-                        chosen = (engine, launcher)
-                        break
+                        if let root = launcher.splashRoot, engine == .splash {
+                            routes.append(Route(engine: engine, executable: nil, installation: root))
+                        } else if engine == .mlx {
+                            guard let installed = installations.first(where: {
+                                $0.engine == .mlx && $0.executable.map {
+                                    URL(fileURLWithPath: $0).deletingLastPathComponent().appendingPathComponent("python") == launcher.binary
+                                } == true
+                            }), let executable = installed.executable else { continue }
+                            routes.append(Route(engine: engine, executable: executable, installation: installed.path))
+                        } else if engine == .llamaCPP {
+                            routes.append(Route(engine: engine, executable: launcher.binary.path,
+                                                installation: launcher.binary.deletingLastPathComponent().path))
+                        }
                     }
-                    guard let (engine, launcher) = chosen else { continue }
-                    let draft = engine == .splash ? localDraft : nil
-                    let mode: BenchmarkMemoryMode = engine == .splash ? .streamed : .standard
-                    // Stable across service restarts. Recheck actual headroom at launch.
-                    let context = min(metadata.family == "qwen35" ? 24_576 : 32_768, metadata.contextLimit ?? 32_768)
-                    guard context >= BenchmarkMemoryPlan.contexts.lowerBound else { continue }
-                    let output = min(2048, context - 1536)
-                    let runtimeExecutable: String?
-                    let runtimeInstallation: String
-                    if engine == .splash {
-                        runtimeExecutable = nil
-                        guard let root = launcher.splashRoot else { continue }
-                        runtimeInstallation = root
-                    } else if engine == .mlx {
-                        guard let installed = installations.first(where: {
-                            $0.engine == .mlx && $0.executable.map {
-                                URL(fileURLWithPath: $0).deletingLastPathComponent().appendingPathComponent("python") == launcher.binary
-                            } == true
-                        }), let executable = installed.executable else { continue }
-                        runtimeExecutable = executable
-                        runtimeInstallation = installed.path
-                    } else {
-                        runtimeExecutable = launcher.binary.path
-                        runtimeInstallation = launcher.binary.deletingLastPathComponent().path
+                    guard let first = routes.first, (metadata.contextLimit ?? 32768) >= 2048 else { continue }
+                    var winners: [AgentPreset: BenchmarkRecommendation.Option] = [:]
+                    for preset in [AgentPreset.performance, .memory, .quality] {
+                        if let option = ranking.winner(source: selection.source, preset: preset),
+                           routes.contains(where: { $0.engine == option.configuration.engine }),
+                           option.configuration.variant == metadata.variant {
+                            winners[preset] = option
+                        }
                     }
                     let alias = alias(instance, label: model.name)
                     let origin = instance.repo?.split(separator: "/").first.map(String.init) ?? instance.place
-                    result.append(Self(id: alias, name: model.name.components(separatedBy: "/").last! + " · " + origin,
-                                       contextWindow: context, maxTokens: output,
+                    let entry = Self(key: alias, label: model.name.components(separatedBy: "/").last! + " · " + origin,
+                                       tuning: AgentTuning(engine: first.engine, context: 2048), choice: AgentChoice(), winners: winners,
                                        reasoning: BenchmarkSuite.isQwen4(metadata.family) || metadata.family.lowercased().hasPrefix("qwen3") || isMuse(metadata.family),
-                                       engine: engine.rawValue, libraryKey: model.key,
+                                       libraryKey: model.key,
                                        binding: Binding(backend: instance.backend.rawValue, ref: instance.ref, assembly: instance.assembly,
                                                         pin: try Pin(locator: locator, selection: selection)),
-                                       metadata: metadata, draft: draft, executable: runtimeExecutable,
-                                       installation: runtimeInstallation, memory: mode))
+                                       metadata: metadata, routes: routes, localDraft: localDraft)
+                    // A removed runtime or adapter must not hide a checkpoint from the editor.
+                    if let choice = choices[alias], let configured = try? entry.applying(choice) {
+                        result.append(configured)
+                    } else { result.append(try entry.applying(AgentChoice())) }
                 } catch is CancellationError { throw CancellationError() }
                 catch { continue } // An incomplete cache entry must not hide the rest of the library.
             }
         }
         return result.sorted {
             if $0.metadata.variant.preferred != $1.metadata.variant.preferred { return $0.metadata.variant.preferred }
-            return $0.id < $1.id
+            return $0.key < $1.key
         }
     }
 
     func plan(thinking: BenchmarkSuite.Thinking = .off) throws -> BenchmarkCommand.Plan {
-        guard let runtime = RuntimeID(rawValue: engine) else { throw RuntimeError("The agent runtime is unavailable.") }
+        let runtime = tuning.engine, installation = route.installation, executable = route.executable
         let installations = BenchmarkServer.installations()
         guard installations.contains(where: {
             $0.engine == runtime && (runtime == .splash ? $0.path == installation : $0.executable == executable)
@@ -152,13 +256,17 @@ struct AgentModel: Encodable, Sendable {
         }
         var args = [runtime.rawValue, binding.pin.locator, "--rounds", "1", "--context", String(contextWindow),
                     "--max-tokens", String(maxTokens), "--thinking", effort.rawValue, "--suite", track.rawValue,
-                    "--memory", memory.rawValue]
+                    "--memory", tuning.memory.rawValue]
         if let executable { args += ["--executable", executable] }
         if let draft {
             _ = try draft.checked()
             try ModelEnhancement.validateDraft(draft.source)
-            args += ["--draft", draft.locator, "--expert-cache-mib", String(Self.expertCacheMiB), "--qwen-loop", "off",
-                     "--speculation", "dflash2", "--kv-format", "auto"]
+            args += ["--draft", draft.locator]
+            if tuning.memory == .streamed { args += ["--expert-cache-mib", String(tuning.expertMiB)] }
+        }
+        if let passes = tuning.doryLoops { args += ["--loops", String(passes)] }
+        if metadata.isQwen4GGUF && (expected == nil || expected?.configuration.settings?.enhancement != nil) {
+            args += ["--qwen-loop", tuning.loop.rawValue, "--speculation", tuning.speculation.rawValue, "--kv-format", tuning.kv.rawValue]
         }
         let plan = try BenchmarkCommand.Plan(args, agent: true)
         guard plan.model.source == selected.source, plan.model.expectedSHA == selected.expectedSHA,

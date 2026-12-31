@@ -2,8 +2,23 @@ import Foundation
 
 private struct ServingChatCheckFailure: Error { let message: String }
 
+private final class ServingChatFixtureClock: @unchecked Sendable {
+    private let lock = NSLock()
+    private var first = true
+    private let end: UInt64
+    init(end: UInt64 = 3_000_000_000) { self.end = end }
+    func now() -> UInt64 {
+        lock.lock()
+        defer { first = false; lock.unlock() }
+        return first ? 1_000_000_000 : end
+    }
+}
+
 private actor ServingChatOutputCapture {
     private var values: [(Int, String, Data)] = []
+    private var speeds: [Double] = []
+    func appendSpeed(_ value: Double) { speeds.append(value) }
+    func speedSnapshot() -> [Double] { speeds }
     func append(_ status: Int, _ mime: String, _ body: Data) { values.append((status, mime, body)) }
     func snapshot() -> [(Int, String, Data)] { values }
 }
@@ -64,6 +79,7 @@ enum ServingChatChecks {
         try await selectedBudgetAndOrigin()
         try await privateIdentityAndResponseFiltering()
         try await incrementalUnicodeAndTools()
+        try await outputTokenMetrics()
         try await malformedUpstreams()
         try await cancellation()
     }
@@ -245,6 +261,7 @@ enum ServingChatChecks {
         })
         var body = request
         body["stream"] = true
+        body["stream_options"] = ["include_usage": true]
         let chat = try ServingChat(encoded(body), transport: fixture)
         try await chat.send(profile: profile, modelID: "default_model", settings: .init()) { status, mime, data in
             await capture.append(status, mime, data)
@@ -252,6 +269,124 @@ enum ServingChatChecks {
         let values = await capture.snapshot()
         let text = values.map { String(decoding: $0.2, as: UTF8.self) }.joined()
         try require(values.count == 5 && values.allSatisfy({ $0.0 == 200 && $0.1 == "text/event-stream" }) && text.contains("Hé🙂") && text.contains("read_file") && text.hasSuffix("data: [DONE]\n\n") && !text.contains("default_model"), "SSE text, tools, usage or stable alias was corrupted")
+    }
+    private static func outputTokenMetrics() async throws {
+        func collect(_ chunks: [Data], stream: Bool = false, includeUsage: Bool = false,
+                     end: UInt64 = 3_000_000_000) async throws -> ([Double], [(Int, String, Data)]) {
+            let capture = ServingChatOutputCapture()
+            let clock = ServingChatFixtureClock(end: end)
+            var body = request
+            body["stream"] = stream
+            if stream { body["stream_options"] = ["include_usage": includeUsage] }
+            let chat = try ServingChat(encoded(body),
+                                       transport: ServingChatFixture(chunks: chunks, mime: stream ? "text/event-stream" : "application/json"),
+                                       now: { clock.now() })
+            if stream {
+                let upstream = try chat.request(profile: profile, modelID: "default_model", settings: .init())
+                let sent = try JSONSerialization.jsonObject(with: upstream.httpBody!) as! [String: Any]
+                try require((sent["stream_options"] as? [String: Any])?["include_usage"] as? Bool == true,
+                            "Streaming metrics did not request authoritative usage")
+            }
+            try await chat.send(profile: profile, modelID: "default_model", settings: .init(),
+                                progress: { await capture.appendSpeed($0) },
+                                output: { await capture.append($0, $1, $2) })
+            return await (capture.speedSnapshot(), capture.snapshot())
+        }
+
+        let textReply = try await collect([encoded(completion("default_model"))])
+        try require(textReply.0 == [0.5], "Text completion throughput did not use authoritative token usage")
+        var toolReply = completion("default_model")
+        toolReply["choices"] = [["index": 0, "message": ["role": "assistant", "content": NSNull(),
+            "tool_calls": [["id": "call_1", "type": "function", "function": ["name": "read_file", "arguments": "{\"path\":\"main.swift\"}"]]]],
+            "finish_reason": "tool_calls"]]
+        toolReply["usage"] = ["prompt_tokens": 9, "completion_tokens": 12, "total_tokens": 21]
+        let fallback = try await collect([encoded(toolReply)])
+        try require(fallback.0 == [6], "Tool-only nonstream rate did not use completion tokens over the whole request")
+        toolReply["timings"] = ["predicted_n": 12, "predicted_ms": 500]
+        let decoded = try await collect([encoded(toolReply)])
+        try require(decoded.0 == [24], "Validated decoder timing did not take precedence over request time")
+        try require(!String(decoding: decoded.1[0].2, as: UTF8.self).contains("timings"), "Private timing metadata leaked to the client")
+
+        let invalidTimings: [Any] = [0, -1, true, "500", 0.000001, 300_001]
+        for invalidMS in invalidTimings {
+            toolReply["timings"] = ["predicted_n": 12, "predicted_ms": invalidMS]
+            let result = try await collect([encoded(toolReply)])
+            try require(result.0 == [6], "Invalid decoder timing prevented a validated usage fallback")
+        }
+        toolReply["timings"] = ["predicted_n": 11, "predicted_ms": 500]
+        let conflict = try await collect([encoded(toolReply)])
+        try require(conflict.0.isEmpty, "Contradictory decoder and usage token counts produced a rate")
+        toolReply["timings"] = ["predicted_n": 12, "predicted_ms": 500]
+        toolReply.removeValue(forKey: "usage")
+        let timingOnly = try await collect([encoded(toolReply)])
+        try require(timingOnly.0 == [24], "Validated decoder count and time required unrelated usage")
+        toolReply["timings"] = ["predicted_per_second": 999_999]
+        let unverifiedRate = try await collect([encoded(toolReply)])
+        try require(unverifiedRate.0.isEmpty, "An unsupported rate or tool text was treated as measured token throughput")
+        toolReply.removeValue(forKey: "timings")
+        toolReply["usage"] = ["completion_tokens": 0]
+        let zero = try await collect([encoded(toolReply)])
+        try require(zero.0.isEmpty, "A zero-output turn published an invalid rate")
+        toolReply["usage"] = ["completion_tokens": 12]
+        for end in [UInt64(1_000_000_000), 999_999_999, 1_000_000_001] {
+            let invalidElapsed = try await collect([encoded(toolReply)], end: end)
+            try require(invalidElapsed.0.isEmpty, "A zero, reversed, or sub-millisecond request clock produced a rate")
+        }
+
+        let call = try frame(["model": "default_model", "choices": [["index": 0,
+            "delta": ["tool_calls": [["index": 0, "id": "call_1", "type": "function",
+                                     "function": ["name": "read_file", "arguments": "{\"path\":"]]]],
+            "finish_reason": NSNull()]]])
+        let terminal = try frame(["model": "default_model", "choices": [["index": 0,
+            "delta": ["tool_calls": [["index": 0, "function": ["arguments": "\"main.swift\"}"]]]],
+            "finish_reason": "tool_calls"]]])
+        let usage = try frame(["model": "default_model", "choices": [], "usage": ["completion_tokens": 12]])
+        let done = Data("data: [DONE]\n\n".utf8)
+        let streamed = try await collect([call, terminal, usage, done], stream: true)
+        let wire = streamed.1.map { String(decoding: $0.2, as: UTF8.self) }.joined()
+        try require(streamed.0 == [6] && streamed.1.count == 3 && !wire.contains("usage") && wire.contains("read_file"),
+                    "Streaming tool metrics counted deltas or relayed unsolicited usage")
+        let fragmented = try await collect((call + terminal + usage + done).map { Data([$0]) }, stream: true)
+        try require(fragmented.0 == streamed.0, "Network fragmentation changed the measured output token rate")
+        let requested = try await collect([call, terminal, usage, done], stream: true, includeUsage: true)
+        try require(requested.0 == [6] && requested.1.count == 4 &&
+                    requested.1.contains(where: { String(decoding: $0.2, as: UTF8.self).contains("completion_tokens") }),
+                    "An explicit client usage request was not preserved")
+        let noUsage = try await collect([call, terminal, done], stream: true)
+        try require(noUsage.0.isEmpty, "A tool-call stream without a token count invented a rate")
+        let timedUsage = try frame(["model": "default_model", "choices": [], "usage": ["completion_tokens": 12],
+                                   "timings": ["predicted_n": 12, "predicted_ms": 500]])
+        let streamDecode = try await collect([call, terminal, timedUsage, done], stream: true)
+        try require(streamDecode.0 == [24], "Streaming decoder timing was ignored")
+        let conflictingUsage = try frame(["model": "default_model", "choices": [], "usage": ["completion_tokens": 13]])
+        let conflictingStream = try await collect([call, terminal, usage, conflictingUsage, done], stream: true)
+        try require(conflictingStream.0.isEmpty, "Conflicting terminal usage produced a dashboard rate")
+
+        for fixture in [
+            ServingChatFixture(chunks: [call, terminal, usage], mime: "text/event-stream"),
+            ServingChatFixture(chunks: [try encoded(toolReply)], failure: true)
+        ] {
+            let capture = ServingChatOutputCapture()
+            let clock = ServingChatFixtureClock()
+            var body = request
+            body["stream"] = fixture.mime == "text/event-stream"
+            let chat = try ServingChat(encoded(body), transport: fixture, now: { clock.now() })
+            try await upstream {
+                try await chat.send(profile: profile, modelID: "default_model", settings: .init(),
+                                    progress: { await capture.appendSpeed($0) },
+                                    output: { await capture.append($0, $1, $2) })
+            }
+            let speeds = await capture.speedSnapshot()
+            try require(speeds.isEmpty, "A truncated or failed turn published a successful throughput sample")
+        }
+        let implicit = try ServingChat(encoded(request), agent: true)
+        try require(!implicit.requestedThinking, "Missing agent reasoning effort was treated as explicit")
+        for effort in ["minimal", "off", "none", "low", "high"] {
+            var body = request
+            body["reasoning_effort"] = effort
+            let explicit = try ServingChat(encoded(body), agent: true)
+            try require(explicit.requestedThinking, "Explicit agent reasoning effort was lost")
+        }
     }
     private static func malformedUpstreams() async throws {
         var badBudget = completion("default_model")

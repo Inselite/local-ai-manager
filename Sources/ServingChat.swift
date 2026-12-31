@@ -6,9 +6,12 @@ import CoreFoundation
 struct ServingChat: Sendable {
     let model: String
     let thinking: BenchmarkSuite.Thinking
+    let requestedThinking: Bool
     private let body: Data
     private let streaming: Bool
     private let requestedTokens: Int?
+    private let includeUsage: Bool
+    private let now: @Sendable () -> UInt64
     private let transport: any BenchmarkStreamTransport
     static let maximumRequestBytes = 1024 * 1024
     static let maximumResponseBytes = 8 * 1024 * 1024
@@ -17,11 +20,13 @@ struct ServingChat: Sendable {
         try self.init(data, transport: ServingChatURLTransport(), agent: agent)
     }
 
-    init(_ data: Data, transport: any BenchmarkStreamTransport, agent: Bool = false) throws {
+    init(_ data: Data, transport: any BenchmarkStreamTransport, agent: Bool = false,
+         now: @escaping @Sendable () -> UInt64 = { DispatchTime.now().uptimeNanoseconds }) throws {
         guard !data.isEmpty, data.count <= Self.maximumRequestBytes,
               var object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             throw ServingError.invalid("Expected a bounded JSON chat request.")
         }
+        requestedThinking = agent && object["reasoning_effort"] != nil
         if agent, let effort = object.removeValue(forKey: "reasoning_effort") {
             switch effort as? String {
             // OMP encodes off as minimal for generic OpenAI-compatible models.
@@ -72,6 +77,7 @@ struct ServingChat: Sendable {
             try ChatInput.keys(options, ["include_usage"])
             if let value = options["include_usage"] { _ = try ChatInput.bool(value) }
         }
+        includeUsage = (object["stream_options"] as? [String: Any])?["include_usage"] as? Bool ?? false
         object["messages"] = try ChatInput.messages(object["messages"], agent: agent)
         let names = try ChatInput.tools(object["tools"])
         if let choice = object["tool_choice"] {
@@ -94,14 +100,17 @@ struct ServingChat: Sendable {
         object["stream"] = streaming
         body = try JSONSerialization.data(withJSONObject: object, options: [.sortedKeys])
         self.transport = transport
+        self.now = now
     }
 
     func send(profile: RuntimeProfile, modelID: String, settings: BenchmarkSuite.Settings,
+              progress: (@Sendable (Double) async -> Void)? = nil,
               output: @escaping ServingOutput) async throws {
         try Task.checkCancellation()
         let request = try request(profile: profile, modelID: modelID, settings: settings)
         let parser = ServingChatResponse(model: model, modelID: modelID, profile: profile, streaming: streaming,
-                                         maxTokens: requestedTokens ?? settings.maxTokens, output: output)
+                                         maxTokens: requestedTokens ?? settings.maxTokens, includeUsage: includeUsage,
+                                         start: now(), now: now, progress: progress, output: output)
         do {
             try await withThrowingTaskGroup(of: Void.self) { group in
                 group.addTask {
@@ -149,6 +158,9 @@ struct ServingChat: Sendable {
         object["temperature"] = 0
         object["reasoning_effort"] = settings.thinking == .off ? "none" : settings.thinking.rawValue
         object["chat_template_kwargs"] = ["enable_thinking": settings.thinking != .off]
+        // Request authoritative output counts for dashboard metrics, but relay
+        // usage only when the client explicitly opted in.
+        if streaming { object["stream_options"] = ["include_usage": true] }
         if profile.engine == .llamaCPP {
             object["cache_prompt"] = true
             object["prompt_hints"] = false
@@ -403,6 +415,15 @@ private actor ServingChatResponse {
     private let identities: Set<String>
     private let streaming: Bool
     private let maxTokens: Int
+    private let includeUsage: Bool
+    private let start: UInt64
+    private let now: @Sendable () -> UInt64
+    private let progress: (@Sendable (Double) async -> Void)?
+    private var completionTokens: Int?
+    private var decoderTokens: Int?
+    private var decoderMS: Double?
+    private var invalidDecoder = false
+    private var conflictingMetrics = false
     private let output: ServingOutput
     private let url: URL
     private let id = "chatcmpl-" + UUID().uuidString.lowercased()
@@ -421,7 +442,9 @@ private actor ServingChatResponse {
     private var sawChoice = false
     private let recordLimit = 1024 * 1024
 
-    init(model: String, modelID: String, profile: RuntimeProfile, streaming: Bool, maxTokens: Int, output: @escaping ServingOutput) {
+    init(model: String, modelID: String, profile: RuntimeProfile, streaming: Bool, maxTokens: Int,
+         includeUsage: Bool, start: UInt64, now: @escaping @Sendable () -> UInt64,
+         progress: (@Sendable (Double) async -> Void)?, output: @escaping ServingOutput) {
         self.model = model
         var identities: Set<String> = [modelID]
         if profile.engine == .mlx, let path = profile.model {
@@ -431,6 +454,10 @@ private actor ServingChatResponse {
         self.identities = identities
         self.streaming = streaming
         self.maxTokens = maxTokens
+        self.includeUsage = includeUsage
+        self.start = start
+        self.now = now
+        self.progress = progress
         self.output = output
         url = profile.endpoint.appendingPathComponent("v1/chat/completions")
     }
@@ -509,7 +536,7 @@ private actor ServingChatResponse {
             done = true
             return
         }
-        let clean = try sanitize(event, chunk: true)
+        guard let clean = try sanitize(event, chunk: true) else { return }
         var frame = Data("data: ".utf8)
         frame.append(clean)
         frame.append(contentsOf: [10, 10])
@@ -517,6 +544,7 @@ private actor ServingChatResponse {
     }
     func finish() async throws {
         try Task.checkCancellation()
+        let end = now()
         guard responseSeen else { throw ServingError.upstream }
         if rejected {
             // Recognize overflow for client compaction without reflecting an
@@ -533,11 +561,13 @@ private actor ServingChatResponse {
             guard done, line.isEmpty, !sawData else { throw ServingError.upstream }
             try await output(200, "text/event-stream", Data("data: [DONE]\n\n".utf8))
         } else {
-            let clean = try sanitize(data, chunk: false)
+            guard let clean = try sanitize(data, chunk: false) else { throw ServingError.upstream }
             try await output(200, "application/json", clean)
         }
+        try Task.checkCancellation()
+        if let progress, let rate = outputRate(end: end) { await progress(rate) }
     }
-    private func sanitize(_ data: Data, chunk: Bool) throws -> Data {
+    private func sanitize(_ data: Data, chunk: Bool) throws -> Data? {
         guard let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any], object["error"] == nil,
               let identity = object["model"] as? String, identities.contains(identity),
               let choices = object["choices"] as? [[String: Any]], choices.count <= 1,
@@ -592,6 +622,7 @@ private actor ServingChatResponse {
             if finish != nil { finished = true }
         }
         clean["choices"] = cleanChoices
+        var outputTokens: Int?
         if let usage = object["usage"], !(usage is NSNull) {
             guard let usage = usage as? [String: Any] else { throw ServingError.upstream }
             var cleanUsage: [String: Any] = [:]
@@ -603,8 +634,55 @@ private actor ServingChatResponse {
                 guard let prompt = cleanUsage["prompt_tokens"] as? Int, count <= prompt else { throw ServingError.upstream }
                 cleanUsage["prompt_tokens_details"] = ["cached_tokens": count]
             }
-            clean["usage"] = cleanUsage
+            outputTokens = cleanUsage["completion_tokens"] as? Int
+            if !chunk || includeUsage { clean["usage"] = cleanUsage }
         }
+        // Only terminal totals are meaningful; never estimate tokens from
+        // content, reasoning text, tool arguments, or the number of SSE deltas.
+        if finished { recordMetrics(object, completion: outputTokens) }
+        if chunk, cleanChoices.isEmpty, clean["usage"] == nil { return nil }
         return try JSONSerialization.data(withJSONObject: clean, options: [.sortedKeys])
+    }
+
+    private func recordMetrics(_ object: [String: Any], completion: Int?) {
+        if let completion {
+            if let previous = completionTokens, previous != completion { conflictingMetrics = true }
+            completionTokens = completion
+        }
+        if let raw = object["timings"], !(raw is NSNull) {
+            guard let timings = raw as? [String: Any] else { invalidDecoder = true; return }
+            if let rawCount = timings["predicted_n"] {
+                if let count = try? ChatInput.integer(rawCount, range: 0...maxTokens) {
+                    if let previous = decoderTokens, previous != count { conflictingMetrics = true }
+                    decoderTokens = count
+                } else { invalidDecoder = true }
+            }
+            if let rawMS = timings["predicted_ms"] {
+                // Sub-millisecond samples do not establish a stable rate.
+                if let number = rawMS as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID(),
+                   number.doubleValue.isFinite, (1...300_000).contains(number.doubleValue) {
+                    if let previous = decoderMS, previous != number.doubleValue { invalidDecoder = true }
+                    decoderMS = number.doubleValue
+                } else { invalidDecoder = true }
+            }
+        }
+    }
+
+    // One final per-turn sample, only after the complete reply has validated
+    // and relayed successfully. Decoder time excludes prefill; the fallback
+    // includes the entire upstream request (and streaming backpressure).
+    private func outputRate(end: UInt64) -> Double? {
+        guard !conflictingMetrics else { return nil }
+        if let completionTokens, let decoderTokens, completionTokens != decoderTokens { return nil }
+        if !invalidDecoder, let milliseconds = decoderMS, let count = decoderTokens ?? completionTokens,
+           count > 0 {
+            let rate = Double(count) * 1000 / milliseconds
+            if rate.isFinite, rate > 0 { return rate }
+        }
+        guard let count = completionTokens, count > 0, end > start else { return nil }
+        let seconds = Double(end - start) / 1_000_000_000
+        guard seconds >= 0.001 else { return nil }
+        let rate = Double(count) / seconds
+        return rate.isFinite && rate > 0 ? rate : nil
     }
 }

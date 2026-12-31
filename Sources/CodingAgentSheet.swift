@@ -7,7 +7,7 @@ import SwiftUI
         let visible = window.screen?.visibleFrame.size ?? NSSize(width: 800, height: 800)
         let panel = NSPanel(contentRect: NSRect(x: 0, y: 0,
                                                width: min(560, max(300, visible.width - 60)),
-                                               height: min(568, max(240, visible.height - 110))),
+                                               height: min(660, max(240, visible.height - 110))),
                             styleMask: [.titled], backing: .buffered, defer: false)
         panel.title = "Coding Agent"
         panel.isReleasedWhenClosed = false
@@ -28,7 +28,10 @@ import SwiftUI
     @State private var client: CodingClient
     @State private var executable: URL?
     @State private var project: String
-    @State private var thinking: BenchmarkSuite.Thinking
+    @State private var live = false
+    @State private var preset = AgentPreset.performance
+    @State private var tuning = AgentTuning(engine: .llamaCPP, context: 32768)
+    @State private var saved = false
     @State private var configured: Bool
     @State private var enable = false
     @State private var models: [AgentModel] = []
@@ -44,7 +47,6 @@ import SwiftUI
         static let client = "codingAgent.client"
         static let model = "codingAgent.modelID"
         static let project = "codingAgent.project"
-        static let thinking = "codingAgent.thinking"
     }
 
     init(requested: String?, close: @escaping () -> Void) {
@@ -52,15 +54,37 @@ import SwiftUI
         self.close = close
         let defaults = UserDefaults.standard
         let client = defaults.string(forKey: Preference.client).flatMap(CodingClient.init(rawValue:)) ?? .omp
-        let savedThinking = defaults.string(forKey: Preference.thinking).flatMap(BenchmarkSuite.Thinking.init(rawValue:))
         _client = State(initialValue: client)
         _executable = State(initialValue: client.executable)
         _project = State(initialValue: defaults.string(forKey: Preference.project) ?? "")
-        _thinking = State(initialValue: savedThinking == .xhigh ? .low : (savedThinking ?? .low))
         _configured = State(initialValue: CodingAgentLauncher.configured)
     }
 
-    private var model: AgentModel? { models.first { $0.id == selectedID } }
+    private var model: AgentModel? { models.first { $0.key == selectedID } }
+    private var choice: AgentChoice {
+        if preset == .custom { return AgentChoice(preset: .custom, custom: tuning) }
+        let original = try? model?.applying(AgentChoice(preset: preset)).tuning.thinking
+        return AgentChoice(preset: preset, thinking: original == tuning.thinking ? nil : tuning.thinking)
+    }
+
+    private func select(_ preset: AgentPreset) {
+        guard let model else { return }
+        do {
+            if preset != .custom { tuning = try model.applying(AgentChoice(preset: preset)).tuning }
+            self.preset = preset
+            error = nil
+            saved = false
+        } catch { self.error = error.localizedDescription }
+    }
+
+    private func resetSelection() {
+        if let model {
+            preset = model.choice.preset
+            tuning = model.tuning
+        }
+        error = nil
+        saved = false
+    }
     private var busy: Bool { operation != nil }
     private var projectPath: String { AppPaths.expand(project) }
     private var absoluteProject: Bool { projectPath.hasPrefix("/") }
@@ -71,12 +95,55 @@ import SwiftUI
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            VStack(alignment: .leading, spacing: 4) {
-                Text("Code with a local model").font(.headline)
-                Text("Open an interactive coding session in Terminal.")
-                    .foregroundStyle(.secondary)
+            HStack {
+                Text("Coding Agent").font(.headline)
+                Spacer()
+                Picker("Section", selection: $live) {
+                    Text("Launch").tag(false)
+                    Text("Live Inference").tag(true)
+                }.pickerStyle(.segmented).labelsHidden().fixedSize().disabled(busy)
             }.padding(.horizontal, 20).padding(.top, 18).padding(.bottom, 12)
 
+            if live {
+                if configured { AgentInference() }
+                else {
+                    ContentUnavailableView("Service not enabled", systemImage: "cpu",
+                        description: Text("Enable local-ai on the Launch tab to inspect OMP and Pi sessions."))
+                }
+            } else { launchForm }
+
+            Divider().padding(.top, 10)
+            HStack(spacing: 10) {
+                Button(live ? "Done" : "Cancel", action: close).keyboardShortcut(.cancelAction).disabled(busy)
+                if busy {
+                    ProgressView().controlSize(.small)
+                    Text("Updating…").font(.callout).foregroundStyle(.secondary)
+                } else if saved && !live {
+                    Text("Preset saved").foregroundStyle(.secondary)
+                }
+                Spacer(minLength: 0)
+                if !live {
+                    Button("Save Preset") { submit(launch: false) }
+                        .disabled(busy || loading || model == nil || !configured || LibraryStore.readOnly)
+                        .help("Update this model in OMP and Pi without opening Terminal")
+                    Button("Open in Terminal") { submit(launch: true) }
+                        .keyboardShortcut(.defaultAction)
+                        .buttonStyle(.borderedProminent)
+                        .disabled(!ready)
+                }
+            }.padding(.horizontal, 20).padding(.vertical, 14)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .task(id: revision) { await discover() }
+        .onChange(of: client) { _, value in executable = value.executable; error = nil }
+        .onChange(of: selectedID) { _, _ in resetSelection() }
+        .onChange(of: tuning) { _, _ in saved = false; error = nil }
+        .onChange(of: project) { _, _ in error = nil }
+        .onChange(of: enable) { _, _ in error = nil }
+        .onDisappear { operation?.cancel() }
+    }
+
+    private var launchForm: some View {
             ScrollViewReader { reader in
                 ScrollView {
                     VStack(alignment: .leading, spacing: 14) {
@@ -104,29 +171,6 @@ import SwiftUI
                     if value != nil { reader.scrollTo("status", anchor: .bottom) }
                 }
             }
-
-            Divider().padding(.top, 10)
-            HStack(spacing: 10) {
-                Button("Cancel", action: close).keyboardShortcut(.cancelAction).disabled(busy)
-                if busy {
-                    ProgressView().controlSize(.small)
-                    Text("Opening…").font(.callout).foregroundStyle(.secondary)
-                }
-                Spacer(minLength: 0)
-                Button("Open in Terminal", action: open)
-                    .keyboardShortcut(.defaultAction)
-                    .buttonStyle(.borderedProminent)
-                    .disabled(!ready)
-            }.padding(.horizontal, 20).padding(.vertical, 14)
-        }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .task(id: revision) { await discover() }
-        .onChange(of: client) { _, value in executable = value.executable; error = nil }
-        .onChange(of: selectedID) { _, _ in error = nil }
-        .onChange(of: thinking) { _, _ in error = nil }
-        .onChange(of: project) { _, _ in error = nil }
-        .onChange(of: enable) { _, _ in error = nil }
-        .onDisappear { operation?.cancel() }
     }
 
     private var clientSection: some View {
@@ -173,30 +217,40 @@ import SwiftUI
                         modelNotice = nil
                     })) {
                         Text("Choose a local model…").tag("")
-                        ForEach(models, id: \.id) { item in
-                            Text(item.name).tag(item.id)
+                        ForEach(models, id: \.key) { item in
+                            Text(item.label).tag(item.key)
                         }
                     }.labelsHidden().frame(maxWidth: .infinity, alignment: .leading)
                     if let model {
-                        Text("\(engineName(model.engine)) · \(model.contextWindow.formatted()) token context")
-                            .help(model.name)
-                            .foregroundStyle(.secondary)
+                        Picker("Preset", selection: Binding(get: { preset }, set: select)) {
+                            ForEach(AgentPreset.allCases, id: \.self) { item in
+                                Text(item.title).tag(item)
+                            }
+                        }.help(AgentRanking.explanation(preset: preset))
+                        if preset == .custom {
+                            AgentTuningControls(model: model, settings: $tuning)
+                        } else {
+                            Text("\(engineName(tuning.engine.rawValue)) · \(tuning.context.formatted()) token context")
+                                .fontWeight(.medium).help(model.label)
+                            Text(tuning.summary).foregroundStyle(.secondary)
+                        }
                         if model.reasoning {
-                            Picker("Reasoning", selection: $thinking) {
-                                Text("Off").tag(BenchmarkSuite.Thinking.off)
+                            Picker("Reasoning", selection: $tuning.thinking) {
+                                if !model.requiresThinking { Text("Off").tag(BenchmarkSuite.Thinking.off) }
                                 Text("Low").tag(BenchmarkSuite.Thinking.low)
                                 Text("High").tag(BenchmarkSuite.Thinking.high)
+                                Text("Extra High").tag(BenchmarkSuite.Thinking.xhigh)
                             }.pickerStyle(.segmented)
-                        } else {
-                            Text("Reasoning: Off — this model does not support it.")
-                                .foregroundStyle(.secondary)
+                        }
+                        if let preview = try? model.applying(choice) {
+                            Text(preview.evidence(thinking: tuning.thinking)).foregroundStyle(.secondary)
                         }
                     }
                 }
                 if let modelNotice {
                     Text(modelNotice).foregroundStyle(.orange)
                 }
-                Text("The model loads on your first prompt.")
+                Text("Opening saves this preset for both agents. Models load on the first prompt.")
                     .foregroundStyle(.secondary)
             }.frame(maxWidth: .infinity, alignment: .leading).padding(5)
         }.disabled(busy)
@@ -210,7 +264,7 @@ import SwiftUI
                     .labelsHidden()
                     .textFieldStyle(.roundedBorder)
                     .help("Type or paste an absolute directory path, or choose a folder")
-                    .onSubmit { open() }
+                    .onSubmit { submit(launch: true) }
                 Button("Choose…", action: chooseProject)
             }
             if !projectPath.isEmpty && !absoluteProject {
@@ -261,21 +315,22 @@ import SwiftUI
             if !selectionRestored {
                 selectionRestored = true
                 if let requested {
-                    selectedID = found.first { $0.libraryKey == requested }?.id ?? ""
+                    selectedID = found.first { $0.libraryKey == requested }?.key ?? ""
                     if selectedID.isEmpty {
                         modelNotice = "The requested Library model is not available for coding. Choose another compatible local model explicitly."
                     }
                 } else {
                     let saved = UserDefaults.standard.string(forKey: Preference.model) ?? ""
-                    selectedID = found.first { $0.id == saved }?.id ?? ""
+                    selectedID = found.first { $0.key == saved }?.key ?? ""
                     if !saved.isEmpty && selectedID.isEmpty {
                         modelNotice = "Your previous model is no longer available. Choose a compatible local model."
                     }
                 }
-            } else if !selectedID.isEmpty && !found.contains(where: { $0.id == selectedID }) {
+            } else if !selectedID.isEmpty && !found.contains(where: { $0.key == selectedID }) {
                 selectedID = ""
                 modelNotice = "The selected model is no longer available. Choose a compatible local model."
             }
+            resetSelection()
         } catch is CancellationError {
         } catch {
             guard !Task.isCancelled else { return }
@@ -296,16 +351,24 @@ import SwiftUI
         if panel.runModal() == .OK, let url = panel.url { project = url.path }
     }
 
-    private func open() {
-        guard ready, let model else { return }
+    private func submit(launch: Bool) {
+        guard !busy, let source = model, launch ? ready : configured else { return }
         let path = projectPath
         error = nil
         let selectedClient = client
-        let selectedThinking = thinking
+        let selectedThinking = tuning.thinking
+        let selectedChoice = choice
         let shouldEnable = !configured && enable
         operation = Task { @MainActor in
             defer { operation = nil }
             do {
+                let model = try source.applying(selectedChoice)
+                if !launch {
+                    try await CodingAgentLauncher.apply(model, enable: false)
+                    if let index = models.firstIndex(where: { $0.key == source.key }) { models[index] = model }
+                    saved = true
+                    return
+                }
                 try await CodingAgentLauncher.open(client: selectedClient, model: model, project: path,
                                                    thinking: model.reasoning ? selectedThinking : .off,
                                                    enable: shouldEnable)
@@ -313,9 +376,8 @@ import SwiftUI
                 if !LibraryStore.readOnly {
                     let defaults = UserDefaults.standard
                     defaults.set(selectedClient.rawValue, forKey: Preference.client)
-                    defaults.set(model.id, forKey: Preference.model)
+                    defaults.set(model.key, forKey: Preference.model)
                     defaults.set(path, forKey: Preference.project)
-                    defaults.set(selectedThinking.rawValue, forKey: Preference.thinking)
                 }
                 close()
             } catch is CancellationError {

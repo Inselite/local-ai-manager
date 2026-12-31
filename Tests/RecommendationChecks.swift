@@ -12,11 +12,12 @@ enum RecommendationChecks {
 
     private static func trial(_ id: String, _ model: BenchmarkMetadata, tasks: [QualityResult],
                               engine: RuntimeID = .llamaCPP, track: BenchmarkTrack = .quality, rounds: Int = 1,
-                              cache: Int? = nil, loops: Int? = nil, samples: [BenchmarkSuite.Sample] = []) -> BenchmarkRecord {
+                              cache: Int? = nil, loops: Int? = nil, samples: [BenchmarkSuite.Sample] = [],
+                              settings: BenchmarkSuite.Settings = .init()) -> BenchmarkRecord {
         let conditions = BenchmarkRecord.Conditions(suite: track.version, modelSHA256: id,
             draftSHA256: engine == .splash ? "draft" : nil, variant: model.variant,
             context: track == .retrieval ? 67_584 : 4096, rounds: rounds, machine: "Mac", physicalBytes: ample.physicalBytes,
-            os: "OS", memoryMode: cache == nil ? nil : .streamed, expertCacheMiB: cache, settings: .init(), loopOverride: loops)
+            os: "OS", memoryMode: cache == nil ? nil : .streamed, expertCacheMiB: cache, settings: settings, loopOverride: loops)
         return BenchmarkRecord(date: Date(timeIntervalSince1970: 2_000_000_000), conditions: conditions, engine: engine,
             serverVersion: "measured", metadata: model, memory: .init(estimatedBytes: 1, assumptions: []), before: ample,
             after: ample, reportedMemoryBytes: nil, readyMS: 1, samples: samples, quality: track == .quick ? nil : tasks)
@@ -132,8 +133,113 @@ enum RecommendationChecks {
             do { _ = try await BenchmarkCommand.execute(["recommend"] + args); preconditionFailure("Accepted invalid selection request") }
             catch is RuntimeError {}
         }
+        try agentRanking(home: home)
         try cache(home: home)
         print("PASS: measured recommendations, repeats, task isolation, exact retrieval, runtime identity, memory and cache changes")
+    }
+
+    private static func agentRanking(home: String) throws {
+        let fm = FileManager.default
+        let root = URL(fileURLWithPath: home).appendingPathComponent("agent-ranking")
+        try fm.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: root) }
+        let source = root.appendingPathComponent("selected.gguf")
+        let alias = root.appendingPathComponent("alias.gguf")
+        try Data().write(to: source)
+        try fm.createSymbolicLink(at: alias, withDestinationURL: source)
+        func asset(_ source: URL, _ metadata: BenchmarkMetadata) -> BenchmarkInventory.Model {
+            .init(selection: .init(source: source, label: "same display name", expectedSHA: nil, directory: false), metadata: metadata)
+        }
+        var inventory = BenchmarkInventory()
+        inventory.models = ["b": [asset(source, preferred)], "a": [asset(root.appendingPathComponent("other.gguf"), stock)]]
+        inventory.runtimes = [.standard(.llamaCPP): .init(version: "measured"), .standard(.splash): .init(version: "measured")]
+        inventory.drafts["draft"] = .init(selection: .init(source: root.appendingPathComponent("draft"), label: "draft",
+                                                         expectedSHA: nil, directory: true), bytes: 1 << 30)
+        func ranking(_ records: [BenchmarkRecord], _ found: BenchmarkInventory? = nil,
+                     system: BenchmarkResources = ample, machine: String = "Mac", os: String = "OS") throws -> AgentRanking {
+            try .init(records: records, inventory: found ?? inventory, system: system, machine: machine, os: os)
+        }
+        let fast = trial("b", preferred, tasks: [exercise("swift", ms: 10), exercise("python", ms: 10)],
+                         settings: .init(maxTokens: 256))
+        let compact = trial("b", preferred, tasks: [exercise("swift", ms: 50), exercise("python", ms: 50)],
+                            engine: .splash, cache: 2048)
+        let step = QualityStep(elapsedMS: 100, promptTokens: 100, completionTokens: 10, cachedTokens: 0)
+        let tools = QualityResult(task: "tools", round: 1, verdict: .init(.passed, total: 3),
+                                  steps: [step, step, step], wallMS: 300)
+        let rich = trial("b", preferred, tasks: [exercise("swift"), exercise("python"), tools,
+                                               exercise("schedule"), exercise("allocation"), exercise("dispatchNL"), exercise("returnsDE")],
+                         track: .intelligence, settings: .init(maxTokens: 1024))
+        let unrelated = trial("a", stock, tasks: [exercise("swift", ms: 1), exercise("python", ms: 1), tools])
+        let records = [unrelated, rich, compact, fast]
+        let ranked = try ranking(records)
+        precondition(ranked.winner(source: source, preset: .performance)?.configuration.settings?.maxTokens == 256)
+        precondition(ranked.winner(source: source, preset: .memory)?.configuration.expertCacheMiB == 2048)
+        precondition(ranked.winner(source: source, preset: .quality)?.configuration.settings?.maxTokens == 1024)
+        precondition(ranked.winner(source: alias, preset: .quality)?.configuration.modelSHA256 == "b")
+        precondition(ranked.winner(source: root.appendingPathComponent("same display name"), preset: .performance) == nil)
+        precondition(ranked.winner(source: source, preset: .custom) == nil)
+        precondition(ranked.winner(source: URL(string: "https://example.invalid/selected.gguf")!, preset: .performance) == nil)
+
+        // A loaded model, swap, thermal state and pressure must not rewrite catalog policies.
+        let busy = BenchmarkResources(physicalBytes: ample.physicalBytes, reclaimableEstimate: 1 << 30,
+                                      swapBytes: 16 << 30, pressure: 2, thermal: 3)
+        let stable = try ranking(records, system: busy)
+        for preset in [AgentPreset.performance, .memory, .quality] {
+            precondition(stable.winner(source: source, preset: preset)?.configuration == ranked.winner(source: source, preset: preset)?.configuration)
+        }
+        var impossible = fast
+        impossible.sampledResidentBytes = ample.physicalBytes
+        let oversized = try ranking([impossible])
+        precondition(oversized.winner(source: source, preset: .performance) == nil)
+        let enormous = BenchmarkMetadata(family: "qwen4exp", architecture: .hybridMoE, variant: .uncensored,
+                                         quantization: "Q4_K_M", weightBytes: ample.physicalBytes, layers: 32, kvHeads: 2, headDimension: 128)
+        var impossibleInventory = inventory
+        impossibleInventory.models["b"] = [asset(source, enormous)]
+        let estimatedImpossible = try ranking([trial("b", enormous, tasks: [exercise("swift"), exercise("python")])], impossibleInventory)
+        precondition(estimatedImpossible.winner(source: source, preset: .performance) == nil)
+        for identity in [("Other Mac", "OS"), ("Mac", "Other OS")] {
+            let foreign = try ranking([fast], machine: identity.0, os: identity.1)
+            precondition(foreign.winner(source: source, preset: .performance) == nil)
+        }
+        let smaller = BenchmarkResources(physicalBytes: 32 << 30, reclaimableEstimate: 32 << 30, swapBytes: 0, pressure: 1, thermal: 0)
+        let differentRAM = try ranking([fast], system: smaller)
+        precondition(differentRAM.winner(source: source, preset: .performance) == nil)
+
+        let failed = trial("b", preferred, tasks: [exercise("swift", result: .wrongAnswer), exercise("python")],
+                           settings: .init(maxTokens: 256))
+        let partial = trial("b", preferred, tasks: [exercise("swift")])
+        let quick = trial("b", preferred, tasks: [], track: .quick)
+        let retrieval = trial("b", preferred, tasks: [exercise("swift"), exercise("python")], track: .retrieval)
+        let isolated = trial("b", preferred, tasks: [exercise("swift"), exercise("python")], engine: .splash,
+                             settings: .init(prefix: .isolated))
+        for invalid in [[fast, failed], [partial], [quick], [retrieval], [isolated]] {
+            let rejected = try ranking(invalid)
+            precondition([AgentPreset.performance, .memory, .quality].allSatisfy { rejected.winner(source: source, preset: $0) == nil })
+        }
+        var changed = inventory
+        changed.runtimes[.standard(.llamaCPP)] = .init(version: "different")
+        let changedRuntime = try ranking([fast], changed)
+        precondition(changedRuntime.winner(source: source, preset: .performance) == nil)
+        changed = inventory
+        changed.drafts = [:]
+        let missingDraft = try ranking([compact], changed)
+        precondition(missingDraft.winner(source: source, preset: .memory) == nil)
+        changed = inventory
+        changed.models["a"] = [asset(source, stock)]
+        let conflictingIdentity = try ranking(records, changed)
+        precondition(conflictingIdentity.winner(source: source, preset: .performance) == nil)
+
+        // More observations win a quality tie before timing; a failed additional
+        // check never becomes evidence merely because the coding checks passed.
+        let repeated = trial("b", preferred, tasks: [exercise("swift"), exercise("python"),
+                                                    exercise("swift", round: 2), exercise("python", round: 2)],
+                             rounds: 2, settings: .init(maxTokens: 768))
+        let reliable = try ranking([fast, repeated])
+        precondition(reliable.winner(source: source, preset: .quality)?.configuration.settings?.maxTokens == 768)
+        let badTools = trial("b", preferred, tasks: [exercise("swift"), exercise("python"), exercise("tools", result: .wrongAnswer)],
+                             settings: .init(maxTokens: 1536))
+        let lessReliable = try ranking([badTools, fast])
+        precondition(lessReliable.winner(source: source, preset: .quality)?.configuration.settings?.maxTokens == 256)
     }
 
     private static func cache(home: String) throws {

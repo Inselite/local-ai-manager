@@ -54,7 +54,9 @@ For example, to test Qwen4 looping with a compatible checkpoint and both adapter
 
 ## Code with OMP or Pi
 
-Open **Running → Coding Agent…**, pick **OMP** or **Pi**, select a local model and choose your project folder. **Open in Terminal** starts the agent there. The first prompt loads the weights; five idle minutes release them.
+Open **Running → Coding Agent…**, pick **OMP** or **Pi**, select a checkpoint and choose your project folder. Use **Best Performance**, **Memory Saver**, **Best Quality** or **Custom**. **Open in Terminal** starts the agent there. The first prompt loads the weights; five idle minutes release them.
+
+**Live Inference** shows the running engine and version, context, reasoning, cache, loops, memory and output speed. See whether the settings match your benchmarks, were adapted to a larger context, or use defaults.
 
 Enable **local-ai** once to keep both clients’ model lists in sync with compatible checkpoints on your Mac. Your defaults stay unchanged. Prefer an existing terminal? Use `/model` and search for `local-ai`. [Setup, CLI examples and removal](docs/guide.md#omp-and-pi)
 

@@ -13,7 +13,10 @@ struct ServingSelection: Equatable, Sendable {
     let request: BenchmarkRecommendation.Request
     let preset: Preset
     var agentID: String?
-    var agentIdentity: [String]?
+    var agentIdentity: AgentModel.Identity?
+    var agentLabel: String?
+    var agentPreset: String?
+    var evidence: String?
     var thinking: BenchmarkSuite.Thinking = .off
 
     init(workload: String, options: [String: String]) throws {
@@ -58,6 +61,8 @@ actor ServingSession {
         let token = UUID()
         let name: String
         var memoryBytes: UInt64?
+        let version: String?
+        var tokensPerSecond: Double?
         let selection: ServingSelection
         let launch: BenchmarkCommand.Launch
         var server: BenchmarkServer { launch.server }
@@ -327,7 +332,7 @@ actor ServingSession {
             let plan = try model.plan(thinking: selection.thinking)
             try Task.checkCancellation()
             if resident != nil { await unload(keepLease: true) }
-            return try await start(plan, selection: selection, expected: nil)
+            return try await start(plan, selection: selection, expected: model.expected)
         }
         let request = selection.request, track = request.workload.track
         let records = try history.read().filter { request.workload.includes($0.conditions.suite) }
@@ -372,7 +377,7 @@ actor ServingSession {
             guard launch.server.child.running else { throw RuntimeError("The private model server exited during loading.") }
             let ready = Resident(name: plan.model.label,
                                  memoryBytes: reported.health == .ready ? reported.memoryBytes : nil,
-                                 selection: selection, launch: launch)
+                                 version: version, selection: selection, launch: launch)
             resident = ready
             publish()
             return ready
@@ -425,6 +430,16 @@ actor ServingSession {
             if let id = current.selection.agentID {
                 result["activePreset"] = "agents"
                 result["model"] = id
+                result["modelName"] = current.selection.agentLabel
+                result["optimization"] = current.selection.agentPreset
+                result["evidence"] = current.selection.evidence
+                result["engineVersion"] = current.version
+                result["residentBytes"] = current.server.child.residentBytes
+                result["memoryBytes"] = current.memoryBytes
+                result["tokensPerSecond"] = current.tokensPerSecond
+                result["quantization"] = current.launch.metadata.quantization
+                result["kvFormat"] = c.settings?.enhancement?.kv.rawValue ?? "auto"
+                result["speculation"] = c.draftSHA256 == nil ? (c.settings?.enhancement?.speculation.rawValue ?? "off") : "dflash2"
             }
             result["engine"] = current.server.profile.engine.rawValue
             result["modelSHA256"] = c.modelSHA256
@@ -433,7 +448,7 @@ actor ServingSession {
             result["expertCacheMiB"] = c.expertCacheMiB
             result["maxTokens"] = c.settings?.maxTokens
             result["thinking"] = current.selection.thinking == .off ? c.settings?.thinking.rawValue : current.selection.thinking.rawValue
-            result["loops"] = c.loopOverride
+            result["loops"] = c.loopOverride ?? current.launch.metadata.loops
             if let policy = c.settings?.enhancement {
                 result["qwenLoop"] = policy.loop.rawValue
                 result["speculation"] = policy.speculation.rawValue
@@ -442,6 +457,11 @@ actor ServingSession {
             }
         }
         return try JSONSerialization.data(withJSONObject: result, options: .sortedKeys)
+    }
+
+    private func recordSpeed(_ speed: Double, token: UUID) {
+        guard speed.isFinite, speed > 0, resident?.token == token else { return }
+        resident?.tokensPerSecond = speed
     }
 
     private func perform(_ path: String, _ body: Data, output: @escaping ServingOutput) async throws {
@@ -456,7 +476,13 @@ actor ServingSession {
                 }
                 selection.agentID = model.id
                 selection.agentIdentity = model.launchIdentity
-                if model.reasoning { selection.thinking = chat.thinking }
+                selection.agentLabel = model.label
+                selection.agentPreset = model.presetName
+                if model.reasoning {
+                    selection.thinking = chat.requestedThinking ? chat.thinking : model.tuning.thinking
+                    if model.requiresThinking, selection.thinking == .off { selection.thinking = .low }
+                }
+                selection.evidence = model.evidence(thinking: selection.thinking)
             } else {
                 selection = try preferred.selecting(chat.model)
             }
@@ -466,10 +492,12 @@ actor ServingSession {
             // Some templates support a thinking switch but not an engine launch flag.
             if selection.thinking != .off { policy.thinking = selection.thinking }
             let settings = policy
+            let token = current.token
             do {
                 try await BenchmarkCommand.guarded(baseline: current.launch.before.swapBytes) {
                     guard server.child.running else { throw ServingError.upstream }
-                    try await chat.send(profile: server.profile, modelID: server.modelID, settings: settings, output: output)
+                    try await chat.send(profile: server.profile, modelID: server.modelID, settings: settings,
+                                        progress: { speed in await self.recordSpeed(speed, token: token) }, output: output)
                 }
             } catch ServingError.invalid(let message) { throw ServingError.invalid(message) }
             catch {
